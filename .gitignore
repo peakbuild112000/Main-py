@@ -1,0 +1,19 @@
+/*
+!.gitignore
+!Main.py
+!Main.py.bak
+!patch_hobby.py
+!_hobby_memory.py
+!_hobby_settings.example.json
+!README.md
+!docs/
+!docs/**
+!_hobby_skills/
+!_hobby_skills/**
+_hobby_skills/__pycache__/
+_hobby_skills/*.bak
+_hobby_skills/exercise_*.py
+
+# Secrets et journaux locaux : ne jamais versionner
+_hobby_settings.json
+_hobby_audit.jsonl

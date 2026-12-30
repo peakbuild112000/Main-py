@@ -1,0 +1,3548 @@
+import faulthandler
+faulthandler.enable()
+
+import io
+import os
+import ast
+import sys
+import json
+import math
+import shutil
+import ctypes
+import base64
+import time
+import webbrowser
+import threading
+import subprocess
+from pathlib import Path
+from typing import Any, Callable, Optional
+import tkinter as tk
+from tkinter import colorchooser, filedialog, messagebox
+import pyautogui
+import mss
+from PIL import Image, ImageGrab
+from google import genai
+from google.genai import types
+from google.genai.errors import APIError
+from groq import Groq, APIError as GroqAPIError
+
+# ==========================================
+# 1. CONFIGURATION & SETTINGS (LOCAL JSON)
+# ==========================================
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+SETTINGS_PATH = os.path.join(BASE_DIR, "_hobby_settings.json")
+MEMORY_PY_PATH = os.path.join(BASE_DIR, "_hobby_memory.py")
+AUDIT_LOG_PATH = os.path.join(BASE_DIR, "_hobby_audit.jsonl")
+SKILLS_DIR = os.path.join(BASE_DIR, "_hobby_skills")
+GENERATIONS_DIR = os.path.join(BASE_DIR, "_hobby_generations")
+SHOTS_DIR = os.path.join(os.path.expanduser("~"), "Desktop", "HobbyShots")
+os.makedirs(SKILLS_DIR, exist_ok=True)
+os.makedirs(GENERATIONS_DIR, exist_ok=True)
+
+DEFAULT_KEYS: list[str] = []
+
+DEFAULT_MACROS: dict[str, list[dict[str, Any]]] = {
+    "Focus Setup": [
+        {"tool": "volume_control", "args": {"action": "mute"}},
+        {"tool": "start_timer", "args": {"minutes": 25, "label": "Focus sprint"}},
+    ],
+    "Desk Snapshot": [
+        {"tool": "snap_screenshot_file", "args": {}},
+        {"tool": "network_status", "args": {}},
+    ],
+}
+
+PROFILES: dict[str, dict[str, Any]] = {
+    "Dev": {"dry_run": False, "dnd_mode": False, "work_minutes": 0.0, "read_screen_as_text": True},
+    "Focus": {"dry_run": False, "dnd_mode": True, "work_minutes": 25.0, "read_screen_as_text": False},
+    "Safe": {"dry_run": True, "dnd_mode": False, "work_minutes": 0.0, "read_screen_as_text": False},
+}
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "api_keys": list(DEFAULT_KEYS),
+    "theme_name": "Cyan",
+    "custom_colors": ["#0ea5e9", "#38bdf8", "#7dd3fc"],
+    "sleep_timeout": 18.0,
+    "max_steps": 20,
+    "pyautogui_pause": 0.15,
+    "dnd_mode": False,
+    "dry_run": False,
+    "summon_vk": 0x20,
+    "enable_ctrl_m_stop": True,
+    "auto_mute_on_timer": False,
+    "active_window_crop": False,
+    "edge_snap": True,
+    "active_profile": "Dev",
+    "max_message_chars": 3500,
+    "warn_long_messages": True,
+    "auto_evolve_enabled": False,
+    "auto_evolve_interval_sec": 300,
+    "auto_evolve_max_per_session": 3,
+    "mcp_servers": {},
+    "mcp_timeout_sec": 15.0,
+    "macros": dict(DEFAULT_MACROS),
+    "monitor_index": 1,
+    "token_saver_crop": False,
+    "read_screen_as_text": False,
+}
+
+def _load_settings() -> dict[str, Any]:
+    cfg = json.loads(json.dumps(DEFAULT_SETTINGS))
+    if os.path.exists(SETTINGS_PATH):
+        try:
+            with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                cfg.update({k: v for k, v in data.items() if k in cfg})
+                if not isinstance(cfg.get("api_keys"), list):
+                    cfg["api_keys"] = []
+                if not isinstance(cfg.get("macros"), dict):
+                    cfg["macros"] = dict(DEFAULT_MACROS)
+                if not isinstance(cfg.get("mcp_servers"), dict):
+                    cfg["mcp_servers"] = {}
+        except Exception:
+            pass
+    return cfg
+
+def _save_settings(cfg: dict[str, Any]) -> None:
+    try:
+        with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2, ensure_ascii=False)
+    except Exception as e:
+        print("Settings save error:", e)
+
+SETTINGS = _load_settings()
+API_KEYS: list[str] = list(SETTINGS["api_keys"])
+
+pyautogui.PAUSE = float(SETTINGS.get("pyautogui_pause", 0.15))
+pyautogui.FAILSAFE = True
+SCREEN_WIDTH, SCREEN_HEIGHT = pyautogui.size()
+
+system_rules = (
+    "You are Hobby, an OpenCode-style desktop automation agent. "
+    "For casual chat, greetings, or simple questions that do not require inspecting the computer, answer directly in plain text without calling tools. "
+    "Always prefer run_terminal, read_file, list_dir_files, and read_screen_text over GUI/mouse actions. "
+    "Never use mouse tools (click_at, right_click_at, double_click_at, move_mouse, scroll_screen) "
+    "unless a terminal command cannot solve the task; the user is prompted to approve every mouse action. "
+    "When clicking is required, use a normalized 0 to 1000 grid (0,0 = top-left; 1000,1000 = bottom-right). "
+    "You can also extend your own capabilities safely via self_evolve_feature (writes validated modules in _hobby_skills/). "
+    "CRITICAL LANGUAGE RULE: Always detect the exact language of the user's latest prompt and reply ONLY in that same language."
+)
+
+AUDIT_LOCK = threading.Lock()
+
+def write_audit_log(tool: str, status: str, detail: str) -> None:
+    entry = {
+        "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "tool": tool,
+        "status": status,
+        "detail": detail[:400],
+    }
+    with AUDIT_LOCK:
+        try:
+            with open(AUDIT_LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+
+def notify_long_message(
+    source: str,
+    text: str,
+    limit: int = 3500,
+    ui: Optional["InteractiveRobotUI"] = None,
+) -> bool:
+    length = len(text)
+    if length <= limit:
+        return False
+    msg = f"Message trop long ({source}) : {length} / {limit} caractères."
+    write_audit_log("long_message_warning", "WARN", f"{source}:{length}/{limit}")
+    if ui is not None:
+        ui.update_status(f"Long ({length}c)", "#f9e2af")
+        if not ui.is_chat_open and not ui.dnd_mode:
+            ui.root.after(0, lambda m=msg: ui.show_speech_bubble(m))
+    return True
+
+def self_repair_empty_bindings() -> int:
+    path = Path(os.path.abspath(__file__))
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except Exception:
+        return 0
+    lt, gt = chr(60), chr(62)
+    targets = (
+        # auto-repaired empty bind
+        # auto-repaired empty bind
+        # auto-repaired empty bind
+        # auto-repaired empty bind
+    )
+    if not any(t in raw for t in targets):
+        return 0
+    lines = raw.splitlines()
+    out: list[str] = []
+    fixed = 0
+    for line in lines:
+        if any(t in line for t in targets):
+            indent = line[:len(line) - len(line.lstrip(" "))]
+            if "_enforce_all_topmost" in line:
+                out.append(f'{indent}self.root.bind("{lt}Map{gt}", lambda e: self._enforce_all_topmost())')
+                out.append(f'{indent}self.root.bind("{lt}FocusIn{gt}", lambda e: self._enforce_all_topmost())')
+            else:
+                out.append(f"{indent}# auto-repaired empty bind")
+            fixed += 1
+        else:
+            out.append(line)
+    try:
+        path.write_text("\n".join(out) + ("\n" if raw.endswith("\n") else ""), encoding="utf-8")
+    except Exception:
+        return 0
+    return fixed
+
+def _force_win32_topmost(win: Optional[tk.Misc]) -> None:
+    if win is None:
+        return
+    try:
+        if hasattr(win, "winfo_exists") and not win.winfo_exists():
+            return
+        hwnd = win.winfo_id()
+        if not hwnd:
+            return
+        user32 = ctypes.windll.user32
+        GA_ROOT = 2
+        root_hwnd = user32.GetAncestor(hwnd, GA_ROOT) or hwnd
+        HWND_TOPMOST = -1
+        SWP_NOMOVE = 0x0002
+        SWP_NOSIZE = 0x0001
+        SWP_NOACTIVATE = 0x0010
+        GWL_EXSTYLE = -20
+        WS_EX_TOPMOST = 0x00000008
+        get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+        set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+        ex_style = get_long(root_hwnd, GWL_EXSTYLE)
+        if not (ex_style & WS_EX_TOPMOST):
+            set_long(root_hwnd, GWL_EXSTYLE, ex_style | WS_EX_TOPMOST)
+        user32.SetWindowPos(
+            root_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+        )
+    except Exception:
+        pass
+
+# ==========================================
+# 2. AGENT TOOLS + MCP + SELF-EVOLUTION
+# ==========================================
+ACTIVE_UI_INSTANCE: Optional["InteractiveRobotUI"] = None
+STATE_LOCK = threading.Lock()
+MCP_LOCK = threading.Lock()
+SKILLS_LOCK = threading.Lock()
+LAST_REGION_SHOT: Optional[Image.Image] = None
+USE_NEXT_REGION_SHOT = False
+LOADED_SKILL_NAMES: list[str] = []
+
+MOUSE_TOOLS = {"click_at", "right_click_at", "double_click_at", "move_mouse", "scroll_screen"}
+
+BLOCKED_BROWSERS = (
+    "chrome", "chrome.exe", "msedge", "msedge.exe", "edge",
+    "firefox", "firefox.exe", "brave", "brave.exe",
+    "opera", "opera.exe", "vivaldi", "vivaldi.exe", "iexplore.exe",
+)
+
+def get_foreground_window_title() -> str:
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return "Unknown"
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return "Untitled"
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        return buf.value.strip() or "Untitled"
+    except Exception:
+        return "Unknown"
+
+def get_foreground_window_rect() -> Optional[dict[str, int]]:
+    try:
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return None
+        rect = wintypes.RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return None
+        w = int(rect.right - rect.left)
+        h = int(rect.bottom - rect.top)
+        if w < 80 or h < 80:
+            return None
+        return {"left": int(rect.left), "top": int(rect.top), "width": w, "height": h}
+    except Exception:
+        return None
+
+def get_visible_windows_list() -> list[str]:
+    titles: list[str] = []
+    try:
+        user32 = ctypes.windll.user32
+        EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+        def _cb(hwnd: Any, _lparam: Any) -> bool:
+            if user32.IsWindowVisible(hwnd):
+                length = user32.GetWindowTextLengthW(hwnd)
+                if length > 0:
+                    buf = ctypes.create_unicode_buffer(length + 1)
+                    user32.GetWindowTextW(hwnd, buf, length + 1)
+                    val = buf.value.strip()
+                    if val and val not in titles:
+                        titles.append(val)
+            return True
+
+        user32.EnumWindows(EnumWindowsProc(_cb), 0)
+    except Exception:
+        pass
+    return titles[:25]
+
+def extract_text_from_image(img: Image.Image) -> str:
+    try:
+        import pytesseract  # type: ignore[import-not-found]
+        candidates = [
+            r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+            r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+            os.path.join(os.path.expanduser("~"), r"AppData\Local\Programs\Tesseract-OCR\tesseract.exe"),
+        ]
+        for exe in candidates:
+            if os.path.exists(exe):
+                pytesseract.pytesseract.tesseract_cmd = exe
+                break
+        text = pytesseract.image_to_string(img)
+        return (text or "").strip()
+    except Exception as e:
+        print("[OCR error]:", e)
+        return ""
+
+def get_monitor_bounds(idx: Optional[int] = None) -> dict[str, int]:
+    target_idx = max(1, int(idx if idx is not None else _resolve_monitor_index()))
+    try:
+        with mss.MSS() as sct:
+            if target_idx < len(sct.monitors):
+                mon = sct.monitors[target_idx]
+            elif len(sct.monitors) > 1:
+                mon = sct.monitors[1]
+            else:
+                mon = sct.monitors[0]
+            return {
+                "left": int(mon["left"]),
+                "top": int(mon["top"]),
+                "width": int(mon["width"]),
+                "height": int(mon["height"]),
+            }
+    except Exception:
+        return {"left": 0, "top": 0, "width": int(SCREEN_WIDTH), "height": int(SCREEN_HEIGHT)}
+
+def read_screen_text(region_only: bool = False) -> str:
+    global LAST_REGION_SHOT
+    img: Optional[Image.Image] = None
+    if region_only and LAST_REGION_SHOT is not None:
+        img = LAST_REGION_SHOT
+    else:
+        try:
+            bounds = get_monitor_bounds()
+            with mss.MSS() as sct:
+                raw = sct.grab(bounds)
+                img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        except Exception:
+            img = None
+
+    active_title = get_foreground_window_title()
+    open_wins = get_visible_windows_list()
+    ocr_text = extract_text_from_image(img) if img is not None else ""
+
+    parts = [f"Active window: {active_title}"]
+    if open_wins:
+        parts.append("Open windows: " + " | ".join(open_wins[:12]))
+    if ocr_text:
+        parts.append("Screen text (OCR):\n" + ocr_text[:4500])
+    else:
+        parts.append("(Tip: install pytesseract + Tesseract OCR for full pixel-to-text reading.)")
+    return "\n".join(parts)
+
+def get_monitor_count() -> int:
+    try:
+        with mss.MSS() as sct:
+            return max(1, len(sct.monitors) - 1)
+    except Exception:
+        return 1
+
+def _resolve_monitor_index() -> int:
+    if ACTIVE_UI_INSTANCE is not None:
+        return max(1, int(ACTIVE_UI_INSTANCE.monitor_index))
+    return max(1, int(SETTINGS.get("monitor_index", 1)))
+
+def _work_mode_remaining_seconds() -> float:
+    if ACTIVE_UI_INSTANCE is None:
+        return 0.0
+    return max(0.0, ACTIVE_UI_INSTANCE.work_mode_until - time.time())
+
+def work_mode_status() -> str:
+    rem = _work_mode_remaining_seconds()
+    if rem <= 0:
+        return "Work Mode is OFF."
+    mins = math.ceil(rem / 60.0)
+    return f"Work Mode is ON: ~{mins} min remaining. Browsers are blocked."
+
+def _clipboard_set(text: str) -> None:
+    try:
+        r = tk.Tk()
+        r.withdraw()
+        r.clipboard_clear()
+        r.clipboard_append(text)
+        r.update()
+        r.destroy()
+    except Exception:
+        pass
+
+def _clipboard_get() -> str:
+    try:
+        r = tk.Tk()
+        r.withdraw()
+        try:
+            data = r.clipboard_get()
+        except Exception:
+            data = ""
+        r.destroy()
+        return str(data)
+    except Exception:
+        return ""
+
+def _clipboard_get_image() -> Optional[Image.Image]:
+    try:
+        img = ImageGrab.grabclipboard()
+        if isinstance(img, Image.Image):
+            return img.convert("RGB")
+    except Exception:
+        pass
+    return None
+
+def _load_threads() -> dict[str, Any]:
+    if os.path.exists(MEMORY_PY_PATH):
+        try:
+            namespace: dict[str, Any] = {}
+            with open(MEMORY_PY_PATH, "r", encoding="utf-8") as f:
+                exec(f.read(), namespace)
+            data = namespace.get("SAVED_THREADS")
+            if isinstance(data, dict) and data.get("threads"):
+                return data
+        except Exception:
+            pass
+    default_id = str(int(time.time()))
+    return {
+        "active_id": default_id,
+        "threads": {default_id: {"title": "New Chat", "messages": []}}
+    }
+
+def _save_threads(store: dict[str, Any]) -> None:
+    try:
+        with open(MEMORY_PY_PATH, "w", encoding="utf-8") as f:
+            f.write("# Auto-generated by Hobby\n")
+            f.write(f"SAVED_THREADS = {repr(store)}\n")
+    except Exception:
+        pass
+
+def _get_active_text_caret() -> Optional[tuple[int, int]]:
+    return None
+
+def _is_dry_run_blocked(action_desc: str) -> bool:
+    if ACTIVE_UI_INSTANCE is not None and ACTIVE_UI_INSTANCE.dry_run:
+        ACTIVE_UI_INSTANCE.update_status(f"Dry-run: {action_desc[:28]}", "#f9e2af")
+        return True
+    return False
+
+def request_mouse_approval(action_name: str, detail: str) -> bool:
+    ui = ACTIVE_UI_INSTANCE
+    if ui is None:
+        return False
+    if ui.dry_run:
+        ui.update_status(f"Dry-run mouse: {detail[:24]}", "#f9e2af")
+        write_audit_log(action_name, "DRY-RUN", detail)
+        return False
+
+    approved_holder = {"ok": False}
+    done = threading.Event()
+
+    def _ask() -> None:
+        try:
+            ui.wake_up()
+            approved_holder["ok"] = bool(
+                messagebox.askyesno(
+                    "Hobby — Mouse Approval",
+                    f"Hobby wants to use the mouse:\n\n{action_name}({detail})\n\nAllow this GUI action?",
+                    parent=ui.root,
+                )
+            )
+        except Exception:
+            approved_holder["ok"] = False
+        finally:
+            done.set()
+
+    ui.root.after(0, _ask)
+    done.wait(timeout=120)
+    write_audit_log(action_name, "OK" if approved_holder["ok"] else "DENIED", detail)
+    return approved_holder["ok"]
+
+def run_terminal(command: str, timeout_sec: int = 20) -> str:
+    cmd_lower = command.lower()
+    if _work_mode_remaining_seconds() > 0 and any(
+        b in cmd_lower for b in ("chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "iexplore")
+    ):
+        mins = math.ceil(_work_mode_remaining_seconds() / 60.0)
+        write_audit_log("run_terminal", "DENIED", command)
+        return f"Blocked by Work Mode ({mins} min left): terminal browser launch denied."
+    if _is_dry_run_blocked(f"cmd {command[:24]}"):
+        write_audit_log("run_terminal", "DRY-RUN", command)
+        return f"[DRY-RUN] Would run: {command}"
+    try:
+        proc = subprocess.run(
+            command,
+            shell=True,
+            cwd=BASE_DIR,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=max(1, min(int(timeout_sec), 120)),
+        )
+        out = (proc.stdout or "") + (("\nSTDERR:\n" + proc.stderr) if proc.stderr else "")
+        out = out.strip() or "(no output)"
+        if proc.returncode != 0 and ACTIVE_UI_INSTANCE is not None:
+            ui = ACTIVE_UI_INSTANCE
+            ui.root.after(0, ui.trigger_error_reaction)
+        write_audit_log("run_terminal", "OK" if proc.returncode == 0 else f"EXIT_{proc.returncode}", command)
+        return f"[exit {proc.returncode}]\n{out[:6000]}"
+    except subprocess.TimeoutExpired:
+        write_audit_log("run_terminal", "TIMEOUT", command)
+        return f"Terminal command timed out after {timeout_sec}s."
+    except Exception as e:
+        write_audit_log("run_terminal", "ERROR", f"{command} -> {e}")
+        return f"Terminal error: {e}"
+
+def read_file(path: str, max_chars: int = 8000) -> str:
+    expanded = os.path.expanduser(path.strip().strip('"').strip("'"))
+    if not os.path.isabs(expanded):
+        candidate = os.path.join(BASE_DIR, expanded)
+        if os.path.exists(candidate):
+            expanded = candidate
+    if not os.path.exists(expanded):
+        return f"File not found: {expanded}"
+
+    ext = os.path.splitext(expanded)[1].lower()
+    max_chars = max(500, min(int(max_chars), 30000))
+
+    if ext == ".docx":
+        try:
+            import docx  # type: ignore[import-not-found]
+            doc = docx.Document(expanded)
+            text = "\n".join(p.text for p in doc.paragraphs if p.text.strip())
+            return f"[{os.path.basename(expanded)}]\n{text[:max_chars]}"
+        except Exception as e:
+            return f"DOCX read error (install python-docx): {e}"
+
+    if ext == ".pdf":
+        try:
+            from pypdf import PdfReader  # type: ignore[import-not-found]
+            reader = PdfReader(expanded)
+            pages = [p.extract_text() or "" for p in reader.pages[:15]]
+            text = "\n".join(pages)
+            return f"[{os.path.basename(expanded)}]\n{text[:max_chars]}"
+        except Exception as e:
+            return f"PDF read error (install pypdf): {e}"
+
+    try:
+        with open(expanded, "r", encoding="utf-8", errors="replace") as f:
+            data = f.read(max_chars)
+        return f"[{os.path.basename(expanded)}]\n{data}"
+    except Exception as e:
+        return f"Read error: {e}"
+
+def list_dir_files(folder: str = ".") -> str:
+    expanded = os.path.expanduser(folder.strip())
+    if not os.path.isabs(expanded):
+        expanded = os.path.join(BASE_DIR, expanded)
+    if not os.path.isdir(expanded):
+        return f"Folder not found: {expanded}"
+    entries = sorted(os.listdir(expanded))[:60]
+    return f"{expanded}:\n" + "\n".join(entries)
+
+def open_system_item(target: str) -> str:
+    user_profile = os.path.expanduser("~")
+    shortcuts = {
+        "desktop": os.path.join(user_profile, "Desktop"),
+        "bureau": os.path.join(user_profile, "Desktop"),
+        "downloads": os.path.join(user_profile, "Downloads"),
+        "telechargements": os.path.join(user_profile, "Downloads"),
+        "documents": os.path.join(user_profile, "Documents"),
+    }
+    clean = target.lower().strip()
+    if _work_mode_remaining_seconds() > 0 and (
+        clean in BLOCKED_BROWSERS or any(b in clean for b in ("chrome", "edge", "firefox", "brave", "opera"))
+    ):
+        mins = math.ceil(_work_mode_remaining_seconds() / 60.0)
+        write_audit_log("open_system_item", "DENIED", target)
+        return f"Blocked by Work Mode ({mins} min left): cannot open browser '{target}'."
+    path = shortcuts.get(clean, target)
+    if _is_dry_run_blocked(f"open {target}"):
+        write_audit_log("open_system_item", "DRY-RUN", target)
+        return f"[DRY-RUN] Would open: {target}"
+    try:
+        os.startfile(path)
+    except Exception:
+        subprocess.Popen(path, shell=True)
+    write_audit_log("open_system_item", "OK", target)
+    return f"Opened: {target}"
+
+def open_url(url: str) -> str:
+    if _work_mode_remaining_seconds() > 0:
+        mins = math.ceil(_work_mode_remaining_seconds() / 60.0)
+        write_audit_log("open_url", "DENIED", url)
+        return f"Blocked by Work Mode ({mins} min left): cannot open URL '{url}'."
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    if _is_dry_run_blocked(f"url {url}"):
+        write_audit_log("open_url", "DRY-RUN", url)
+        return f"[DRY-RUN] Would open URL: {url}"
+    webbrowser.open(url)
+    write_audit_log("open_url", "OK", url)
+    return f"Opened URL: {url}"
+
+def volume_control(action: str, steps: int = 5) -> str:
+    act = action.lower().strip()
+    if _is_dry_run_blocked(f"vol {act}"):
+        return f"[DRY-RUN] Volume {act}."
+    if act == "mute":
+        pyautogui.press("volumemute")
+        return "Audio muted/unmuted."
+    key = "volumeup" if act == "up" else "volumedown"
+    for _ in range(min(max(1, steps), 25)):
+        pyautogui.press(key)
+    return f"Volume {act} ({steps} steps)."
+
+def show_desktop() -> str:
+    if _is_dry_run_blocked("show_desktop"):
+        return "[DRY-RUN] Show desktop."
+    pyautogui.hotkey("win", "d")
+    return "Desktop shown."
+
+def window_manager(action: str) -> str:
+    act = action.lower().strip()
+    if _is_dry_run_blocked(f"win {act}"):
+        return f"[DRY-RUN] Window {act}."
+    mapping = {
+        "snap_left": ("win", "left"),
+        "snap_right": ("win", "right"),
+        "maximize": ("win", "up"),
+        "minimize": ("win", "down"),
+        "next_screen": ("win", "shift", "right"),
+        "close": ("alt", "f4"),
+    }
+    keys = mapping.get(act)
+    if not keys:
+        return f"Unknown window action: {action}"
+    pyautogui.hotkey(*keys)
+    return f"Window action: {act}"
+
+def toggle_focus_mode(action: str = "toggle") -> str:
+    if _is_dry_run_blocked("focus_mode"):
+        return "[DRY-RUN] Focus mode."
+    pyautogui.press("volumemute")
+    pyautogui.hotkey("win", "n")
+    return f"Focus mode ({action}) toggled."
+
+def save_note(content: str, title: str = "Note") -> str:
+    notes_path = os.path.join(os.path.expanduser("~"), "Desktop", "hobby_notes.txt")
+    timestamp = time.strftime("%Y-%m-%d %H:%M")
+    with open(notes_path, "a", encoding="utf-8") as f:
+        f.write(f"\n[{timestamp}] --- {title} ---\n{content}\n")
+    return f"Note '{title}' saved to Desktop/hobby_notes.txt."
+
+def read_notes() -> str:
+    notes_path = os.path.join(os.path.expanduser("~"), "Desktop", "hobby_notes.txt")
+    if not os.path.exists(notes_path):
+        return "No notes found yet."
+    with open(notes_path, "r", encoding="utf-8") as f:
+        data = f.read()
+    return f"Recent notes:\n{data[-1200:]}"
+
+def network_status() -> str:
+    try:
+        ping_out = subprocess.check_output(["ping", "-n", "1", "8.8.8.8"], timeout=3, text=True)
+        latency = next((line.strip() for line in ping_out.splitlines() if "temps=" in line.lower() or "time=" in line.lower()), "Connected")
+    except Exception:
+        return "Offline: no internet connection."
+    try:
+        wifi_out = subprocess.check_output(["netsh", "wlan", "show", "interfaces"], timeout=3, text=True, errors="ignore")
+        ssid = next((l.split(":", 1)[1].strip() for l in wifi_out.splitlines() if "SSID" in l and "BSSID" not in l), "Ethernet/Wi-Fi")
+    except Exception:
+        ssid = "Connected"
+    return f"Online ({ssid}) - {latency}"
+
+def system_stats() -> str:
+    bounds = get_monitor_bounds()
+    return f"Screen: {bounds['width']}x{bounds['height']} | Monitor: {_resolve_monitor_index()} | PID: {os.getpid()} | Time: {time.strftime('%H:%M:%S')}"
+
+def snap_screenshot_file() -> str:
+    os.makedirs(SHOTS_DIR, exist_ok=True)
+    path = os.path.join(SHOTS_DIR, f"shot_{int(time.time())}.png")
+    bounds = get_monitor_bounds()
+    with mss.MSS() as sct:
+        raw = sct.grab(bounds)
+        img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        img.save(path)
+    return f"Screenshot saved: {path}"
+
+def capture_region(x1: int, y1: int, x2: int, y2: int) -> str:
+    global LAST_REGION_SHOT, USE_NEXT_REGION_SHOT
+    bounds = get_monitor_bounds()
+    mw, mh = bounds["width"], bounds["height"]
+    mleft, mtop = bounds["left"], bounds["top"]
+    left = mleft + max(0, min(mw - 1, int((min(x1, x2) / 1000) * mw)))
+    top = mtop + max(0, min(mh - 1, int((min(y1, y2) / 1000) * mh)))
+    right = mleft + max(left - mleft + 10, min(mw, int((max(x1, x2) / 1000) * mw)))
+    bottom = mtop + max(top - mtop + 10, min(mh, int((max(y1, y2) / 1000) * mh)))
+    with mss.MSS() as sct:
+        raw = sct.grab({"left": left, "top": top, "width": right - left, "height": bottom - top})
+        img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+
+    with STATE_LOCK:
+        LAST_REGION_SHOT = img
+        if ACTIVE_UI_INSTANCE is not None and ACTIVE_UI_INSTANCE.token_saver_crop:
+            USE_NEXT_REGION_SHOT = True
+            return f"Region captured ({right - left}x{bottom - top}) -> queued for next step vision context."
+
+    os.makedirs(SHOTS_DIR, exist_ok=True)
+    path = os.path.join(SHOTS_DIR, f"crop_{int(time.time())}.png")
+    img.save(path)
+    return f"Region captured ({right - left}x{bottom - top}) -> {path}"
+
+def start_timer(minutes: float, label: str = "Break reminder!") -> str:
+    seconds = max(1, int(minutes * 60))
+    if ACTIVE_UI_INSTANCE is not None:
+        ui = ACTIVE_UI_INSTANCE
+        ui.root.after(0, lambda: ui.schedule_reminder(seconds, label))
+    return f"Timer set for {minutes} min: '{label}'."
+
+def _norm_xy(x: int, y: int) -> tuple[int, int]:
+    bounds = get_monitor_bounds()
+    rx = bounds["left"] + int((x / 1000) * bounds["width"])
+    ry = bounds["top"] + int((y / 1000) * bounds["height"])
+    if ACTIVE_UI_INSTANCE is not None:
+        ui = ACTIVE_UI_INSTANCE
+        ui.root.after(0, lambda px=rx, py=ry: ui.set_eye_target(px, py))
+    return rx, ry
+
+def click_at(x: int, y: int) -> str:
+    rx, ry = _norm_xy(x, y)
+    if not request_mouse_approval("click_at", f"x={x}, y={y}"):
+        return "Mouse action denied by user. Prefer run_terminal or file tools instead."
+    pyautogui.click(rx, ry)
+    return f"Left click at ({rx}, {ry})."
+
+def right_click_at(x: int, y: int) -> str:
+    rx, ry = _norm_xy(x, y)
+    if not request_mouse_approval("right_click_at", f"x={x}, y={y}"):
+        return "Mouse action denied by user. Prefer run_terminal or file tools instead."
+    pyautogui.rightClick(rx, ry)
+    return f"Right click at ({rx}, {ry})."
+
+def double_click_at(x: int, y: int) -> str:
+    rx, ry = _norm_xy(x, y)
+    if not request_mouse_approval("double_click_at", f"x={x}, y={y}"):
+        return "Mouse action denied by user. Prefer run_terminal or file tools instead."
+    pyautogui.doubleClick(rx, ry)
+    return f"Double click at ({rx}, {ry})."
+
+def move_mouse(x: int, y: int) -> str:
+    rx, ry = _norm_xy(x, y)
+    if not request_mouse_approval("move_mouse", f"x={x}, y={y}"):
+        return "Mouse action denied by user. Prefer run_terminal or file tools instead."
+    pyautogui.moveTo(rx, ry, duration=0.15)
+    return f"Mouse moved to ({rx}, {ry})."
+
+def scroll_screen(direction: str, amount: int = 500) -> str:
+    if not request_mouse_approval("scroll_screen", f"direction={direction}, amount={amount}"):
+        return "Mouse action denied by user. Prefer run_terminal or file tools instead."
+    clicks = abs(amount) if direction.lower() == "up" else -abs(amount)
+    pyautogui.scroll(clicks)
+    return f"Scrolled {direction} by {abs(amount)}."
+
+def type_text(text: str, press_enter: bool = False) -> str:
+    if _is_dry_run_blocked(f"type {text[:18]}"):
+        return f"[DRY-RUN] Typed: {text}"
+    if text.isascii():
+        pyautogui.write(text, interval=0.01)
+    else:
+        _clipboard_set(text)
+        pyautogui.hotkey("ctrl", "v")
+    if press_enter:
+        pyautogui.press("enter")
+    return f"Typed: {text}"
+
+def press_key(key: str) -> str:
+    if _is_dry_run_blocked(f"key {key}"):
+        return f"[DRY-RUN] Pressed: {key}"
+    pyautogui.press(key)
+    return f"Pressed: {key}"
+
+def hotkey(keys: list[str]) -> str:
+    if _is_dry_run_blocked(f"hotkey {'+'.join(keys)}"):
+        return f"[DRY-RUN] Hotkey: {'+'.join(keys)}"
+    pyautogui.hotkey(*keys)
+    return f"Hotkey: {'+'.join(keys)}"
+
+def read_clipboard() -> str:
+    return f"Clipboard: {_clipboard_get()[:500]}"
+
+def write_clipboard(text: str) -> str:
+    _clipboard_set(text)
+    return "Clipboard updated."
+
+def wait_seconds(seconds: float = 2.0) -> str:
+    time.sleep(min(max(0.0, seconds), 10.0))
+    return f"Waited {seconds}s."
+
+def load_skills_from_dir() -> list[str]:
+    global LOADED_SKILL_NAMES
+    with SKILLS_LOCK:
+        for old_name in LOADED_SKILL_NAMES:
+            TOOLS_MAP.pop(old_name, None)
+            GROQ_TOOLS[:] = [t for t in GROQ_TOOLS if t.get("function", {}).get("name") != old_name]
+            ALL_TOOLS[:] = [fn for fn in ALL_TOOLS if getattr(fn, "__name__", "") != old_name]
+        LOADED_SKILL_NAMES.clear()
+
+        if not os.path.isdir(SKILLS_DIR):
+            return []
+
+        loaded: list[str] = []
+        for fname in sorted(os.listdir(SKILLS_DIR)):
+            if not fname.endswith(".py") or fname.startswith((".", "_")):
+                continue
+            skill_id = fname[:-3]
+            fpath = os.path.join(SKILLS_DIR, fname)
+            try:
+                spec = importlib_util_load(skill_id, fpath)
+                if spec is None or not hasattr(spec, "run"):
+                    continue
+                reg_name = f"skill_{skill_id}"
+                desc = str(getattr(spec, "DESCRIPTION", getattr(spec, "__doc__", "") or f"Self-evolved skill {skill_id}"))
+                params = getattr(spec, "PARAMETERS", {"type": "object", "properties": {}})
+
+                def _make_skill_wrapper(mod: Any, r_name: str) -> Callable[..., str]:
+                    def _skill_tool(**kwargs: Any) -> str:
+                        if _is_dry_run_blocked(f"skill {r_name}"):
+                            write_audit_log(r_name, "DRY-RUN", json.dumps(kwargs, ensure_ascii=False))
+                            return f"[DRY-RUN] Would run {r_name}"
+                        try:
+                            res = mod.run(**kwargs)
+                            write_audit_log(r_name, "OK", r_name)
+                            return str(res)[:6000]
+                        except Exception as exc:
+                            write_audit_log(r_name, "ERROR", str(exc))
+                            return f"Skill error ({r_name}): {exc}"
+                    _skill_tool.__name__ = r_name
+                    _skill_tool.__doc__ = desc
+                    return _skill_tool
+
+                wrapper = _make_skill_wrapper(spec, reg_name)
+                TOOLS_MAP[reg_name] = wrapper
+                ALL_TOOLS.append(wrapper)
+                GROQ_TOOLS.append({
+                    "type": "function",
+                    "function": {
+                        "name": reg_name,
+                        "description": f"[SKILL] {desc}",
+                        "parameters": params,
+                    },
+                })
+                LOADED_SKILL_NAMES.append(reg_name)
+                loaded.append(reg_name)
+            except Exception as exc:
+                write_audit_log("skill_load", "ERROR", f"{skill_id}: {exc}")
+                print(f"[Skill {skill_id} load error]:", exc)
+        return loaded
+
+def importlib_util_load(name: str, path: str) -> Optional[Any]:
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(f"hobby_skill_{name}_{int(time.time() * 1000)}", path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+def self_evolve_feature(
+    skill_name: str,
+    description: str,
+    python_code: str,
+    test_args_json: str = "{}",
+) -> str:
+    safe_name = "".join(ch for ch in skill_name.lower() if ch.isalnum() or ch == "_")
+    if not safe_name:
+        return "Invalid skill_name."
+
+    if _is_dry_run_blocked(f"evolve {safe_name}"):
+        write_audit_log("self_evolve_feature", "DRY-RUN", safe_name)
+        return f"[DRY-RUN] Would create skill '{safe_name}'."
+
+    target_path = os.path.join(SKILLS_DIR, f"{safe_name}.py")
+    backup_path = os.path.join(SKILLS_DIR, f".{safe_name}.bak")
+
+    try:
+        tree = ast.parse(python_code)
+    except SyntaxError as e:
+        write_audit_log("self_evolve_feature", "REJECTED_SYNTAX", f"{safe_name}: {e}")
+        return f"Syntax error: {e}"
+
+    forbidden_calls = {"eval", "exec", "__import__", "compile"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in forbidden_calls:
+            write_audit_log("self_evolve_feature", "REJECTED_POLICY", f"{safe_name}: {node.func.id}")
+            return f"Blocked call in skill: {node.func.id}"
+
+    if os.path.exists(target_path):
+        shutil.copy2(target_path, backup_path)
+
+    with open(target_path, "w", encoding="utf-8") as f:
+        f.write(python_code)
+
+    check = subprocess.run(
+        [sys.executable, "-m", "py_compile", target_path],
+        capture_output=True, text=True, timeout=10,
+    )
+    if check.returncode != 0:
+        if os.path.exists(backup_path):
+            shutil.replace(backup_path, target_path)
+        write_audit_log("self_evolve_feature", "REJECTED_COMPILE", check.stderr)
+        return f"Compile failed (rolled back): {check.stderr[:500]}"
+
+    test_snippet = (
+        f"import importlib.util, json; "
+        f"spec = importlib.util.spec_from_file_location('skill_mod', r'{target_path}'); "
+        f"mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
+        f"args = json.loads({json.dumps(test_args_json)}); "
+        f"res = mod.run(**args); "
+        f"assert res is not None, 'run() returned None'; "
+        f"print('OK:', str(res)[:300])"
+    )
+    test_proc = subprocess.run(
+        [sys.executable, "-c", test_snippet],
+        capture_output=True, text=True, timeout=10,
+    )
+    if test_proc.returncode != 0:
+        if os.path.exists(backup_path):
+            shutil.replace(backup_path, target_path)
+        write_audit_log("self_evolve_feature", "REJECTED_TEST", test_proc.stderr)
+        return f"Smoke test failed (rolled back): {test_proc.stderr[:500]}"
+
+    load_skills_from_dir()
+    reset_memory()
+    write_audit_log("self_evolve_feature", "PROMOTED", f"{safe_name}: {description}")
+    return f"Skill '{safe_name}' promoted and loaded. {test_proc.stdout.strip()}"
+
+def _next_generation_path() -> Path:
+    existing = sorted(Path(GENERATIONS_DIR).glob("Main_gen_*.py"))
+    nums: list[int] = []
+    for p in existing:
+        part = p.stem.replace("Main_gen_", "")
+        if part.isdigit():
+            nums.append(int(part))
+    nxt = (max(nums) + 1) if nums else 1
+    return Path(GENERATIONS_DIR) / f"Main_gen_{nxt:03d}.py"
+
+def _current_features_snapshot() -> dict[str, Any]:
+    skills = sorted(p.name for p in Path(SKILLS_DIR).glob("*.py") if not p.name.startswith(("_", ".")))
+    return {
+        "tools": sorted(TOOLS_MAP.keys()),
+        "skills": skills,
+        "mcp_servers": list((SETTINGS.get("mcp_servers") or {}).keys()),
+        "generation_file": os.path.abspath(__file__),
+    }
+
+ALL_TOOLS: list[Callable[..., Any]] = [
+    run_terminal, read_screen_text, read_file, list_dir_files,
+    click_at, right_click_at, double_click_at, move_mouse, scroll_screen,
+    type_text, press_key, hotkey, read_clipboard, write_clipboard, wait_seconds,
+    open_system_item, open_url, volume_control, show_desktop,
+    window_manager, toggle_focus_mode, save_note, read_notes,
+    capture_region, work_mode_status,
+    network_status, system_stats, snap_screenshot_file, start_timer,
+    self_evolve_feature,
+]
+TOOLS_MAP: dict[str, Callable[..., Any]] = {fn.__name__: fn for fn in ALL_TOOLS}
+
+GROQ_TOOLS: list[dict[str, Any]] = [
+    {"type": "function", "function": {"name": "run_terminal", "description": "PREFERRED: Run a shell/terminal command.", "parameters": {"type": "object", "properties": {"command": {"type": "string"}, "timeout_sec": {"type": "integer"}}, "required": ["command"]}}},
+    {"type": "function", "function": {"name": "read_screen_text", "description": "Read text visible on screen (OCR + open window titles) without saving a picture.", "parameters": {"type": "object", "properties": {"region_only": {"type": "boolean"}}}}},
+    {"type": "function", "function": {"name": "read_file", "description": "Read a local file.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "max_chars": {"type": "integer"}}, "required": ["path"]}}},
+    {"type": "function", "function": {"name": "list_dir_files", "description": "List files inside a folder.", "parameters": {"type": "object", "properties": {"folder": {"type": "string"}}, "required": ["folder"]}}},
+    {"type": "function", "function": {"name": "click_at", "description": "Mouse only (requires user approval).", "parameters": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}, "required": ["x", "y"]}}},
+    {"type": "function", "function": {"name": "right_click_at", "description": "Mouse only (requires user approval).", "parameters": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}, "required": ["x", "y"]}}},
+    {"type": "function", "function": {"name": "double_click_at", "description": "Mouse only (requires user approval).", "parameters": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}, "required": ["x", "y"]}}},
+    {"type": "function", "function": {"name": "move_mouse", "description": "Mouse only (requires user approval).", "parameters": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}, "required": ["x", "y"]}}},
+    {"type": "function", "function": {"name": "scroll_screen", "description": "Mouse only (requires user approval).", "parameters": {"type": "object", "properties": {"direction": {"type": "string", "enum": ["up", "down"]}, "amount": {"type": "integer"}}, "required": ["direction"]}}},
+    {"type": "function", "function": {"name": "type_text", "description": "Type text.", "parameters": {"type": "object", "properties": {"text": {"type": "string"}, "press_enter": {"type": "boolean"}}, "required": ["text"]}}},
+    {"type": "function", "function": {"name": "press_key", "description": "Press single key.", "parameters": {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]}}},
+    {"type": "function", "function": {"name": "hotkey", "description": "Keyboard shortcut.", "parameters": {"type": "object", "properties": {"keys": {"type": "array", "items": {"type": "string"}}}, "required": ["keys"]}}},
+    {"type": "function", "function": {"name": "read_clipboard", "description": "Read clipboard.", "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {"name": "write_clipboard", "description": "Copy text to clipboard.", "parameters": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}},
+    {"type": "function", "function": {"name": "wait_seconds", "description": "Wait seconds.", "parameters": {"type": "object", "properties": {"seconds": {"type": "number"}}, "required": ["seconds"]}}},
+    {"type": "function", "function": {"name": "open_system_item", "description": "Open folder or app.", "parameters": {"type": "object", "properties": {"target": {"type": "string"}}, "required": ["target"]}}},
+    {"type": "function", "function": {"name": "open_url", "description": "Open URL in browser.", "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}}},
+    {"type": "function", "function": {"name": "volume_control", "description": "Control volume.", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["up", "down", "mute"]}, "steps": {"type": "integer"}}, "required": ["action"]}}},
+    {"type": "function", "function": {"name": "show_desktop", "description": "Show Windows desktop.", "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {"name": "window_manager", "description": "Manage active window.", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["snap_left", "snap_right", "maximize", "minimize", "next_screen", "close"]}}, "required": ["action"]}}},
+    {"type": "function", "function": {"name": "toggle_focus_mode", "description": "Toggle Focus mode.", "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {"name": "save_note", "description": "Save a note.", "parameters": {"type": "object", "properties": {"content": {"type": "string"}, "title": {"type": "string"}}, "required": ["content"]}}},
+    {"type": "function", "function": {"name": "read_notes", "description": "Read saved notes.", "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {"name": "capture_region", "description": "Capture a screen crop.", "parameters": {"type": "object", "properties": {"x1": {"type": "integer"}, "y1": {"type": "integer"}, "x2": {"type": "integer"}, "y2": {"type": "integer"}}, "required": ["x1", "y1", "x2", "y2"]}}},
+    {"type": "function", "function": {"name": "work_mode_status", "description": "Check Work Mode status.", "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {"name": "network_status", "description": "Check Wi-Fi and Internet latency.", "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {"name": "system_stats", "description": "Check screen resolution and process info.", "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {"name": "snap_screenshot_file", "description": "Save a screenshot.", "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {"name": "start_timer", "description": "Start a timer.", "parameters": {"type": "object", "properties": {"minutes": {"type": "number"}, "label": {"type": "string"}}, "required": ["minutes"]}}},
+    {"type": "function", "function": {"name": "self_evolve_feature", "description": "Create and validate a reusable Python skill in _hobby_skills/.", "parameters": {"type": "object", "properties": {"skill_name": {"type": "string"}, "description": {"type": "string"}, "python_code": {"type": "string"}, "test_args_json": {"type": "string"}}, "required": ["skill_name", "description", "python_code"]}}},
+]
+
+class MCPStdioClient:
+    def __init__(self, name: str, command: str, args: Optional[list[str]] = None) -> None:
+        self.name = name
+        self.command = command
+        self.args = list(args or [])
+        self.proc: Optional[subprocess.Popen[str]] = None
+        self._req_id = 0
+        self._io_lock = threading.Lock()
+
+    def _next_id(self) -> int:
+        self._req_id += 1
+        return self._req_id
+
+    def _rpc(self, method: str, params: Optional[dict[str, Any]] = None, timeout: float = 15.0) -> dict[str, Any]:
+        if self.proc is None or self.proc.poll() is not None or self.proc.stdin is None or self.proc.stdout is None:
+            raise RuntimeError(f"MCP server '{self.name}' is not running.")
+        req_id = self._next_id()
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            payload["params"] = params
+
+        with self._io_lock:
+            self.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            self.proc.stdin.flush()
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                line = self.proc.stdout.readline()
+                if not line:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except Exception:
+                    continue
+                if msg.get("id") == req_id:
+                    if "error" in msg:
+                        raise RuntimeError(str(msg["error"]))
+                    return msg.get("result") or {}
+        raise TimeoutError(f"MCP timeout on '{self.name}.{method}'")
+
+    def _notify(self, method: str, params: Optional[dict[str, Any]] = None) -> None:
+        if self.proc is None or self.proc.poll() is not None or self.proc.stdin is None:
+            return
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            payload["params"] = params
+        with self._io_lock:
+            self.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            self.proc.stdin.flush()
+
+    def start_and_list_tools(self, timeout: float = 15.0) -> list[dict[str, Any]]:
+        cmd = [self.command, *self.args]
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        self._rpc("initialize", {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "HobbyAI", "version": "1.0"},
+        }, timeout=timeout)
+        self._notify("notifications/initialized")
+        res = self._rpc("tools/list", {}, timeout=timeout)
+        tools = res.get("tools") or []
+        return [t for t in tools if isinstance(t, dict) and t.get("name")]
+
+    def call_tool(self, tool_name: str, arguments: dict[str, Any], timeout: float = 20.0) -> str:
+        res = self._rpc("tools/call", {"name": tool_name, "arguments": arguments}, timeout=timeout)
+        content = res.get("content")
+        if isinstance(content, list):
+            parts: list[str] = []
+            for item in content:
+                if isinstance(item, dict) and item.get("type") == "text":
+                    parts.append(str(item.get("text", "")))
+                else:
+                    parts.append(json.dumps(item, ensure_ascii=False))
+            return "\n".join(parts).strip() or "OK."
+        return json.dumps(res, ensure_ascii=False)
+
+    def stop(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=2)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+        self.proc = None
+
+class MCPManager:
+    def __init__(self) -> None:
+        self.clients: dict[str, MCPStdioClient] = {}
+        self.registered_names: list[str] = []
+
+    def stop_all(self) -> None:
+        for client in self.clients.values():
+            client.stop()
+        self.clients.clear()
+
+    def reload_from_settings(self, cfg: dict[str, Any]) -> list[str]:
+        with MCP_LOCK:
+            self.stop_all()
+            for old_name in self.registered_names:
+                TOOLS_MAP.pop(old_name, None)
+                GROQ_TOOLS[:] = [t for t in GROQ_TOOLS if t.get("function", {}).get("name") != old_name]
+                ALL_TOOLS[:] = [fn for fn in ALL_TOOLS if getattr(fn, "__name__", "") != old_name]
+            self.registered_names.clear()
+
+            servers = cfg.get("mcp_servers") or {}
+            timeout = float(cfg.get("mcp_timeout_sec", 15.0))
+            loaded_labels: list[str] = []
+
+            for srv_name, srv_cfg in servers.items():
+                if not isinstance(srv_cfg, dict) or not srv_cfg.get("enabled", True):
+                    continue
+                cmd = str(srv_cfg.get("command", "")).strip()
+                args = [str(a) for a in (srv_cfg.get("args") or [])]
+                if not cmd:
+                    continue
+                try:
+                    client = MCPStdioClient(srv_name, cmd, args)
+                    tools = client.start_and_list_tools(timeout=timeout)
+                    self.clients[srv_name] = client
+
+                    for tool_def in tools:
+                        raw_tool = str(tool_def["name"])
+                        reg_name = f"mcp_{srv_name}_{raw_tool}"
+                        schema = tool_def.get("inputSchema") or {"type": "object", "properties": {}}
+
+                        def _make_wrapper(c: MCPStdioClient, t_name: str, r_name: str, desc: str) -> Callable[..., str]:
+                            def _mcp_tool(**kwargs: Any) -> str:
+                                if _is_dry_run_blocked(f"mcp {r_name}"):
+                                    write_audit_log(r_name, "DRY-RUN", json.dumps(kwargs, ensure_ascii=False))
+                                    return f"[DRY-RUN] Would call {r_name}"
+                                try:
+                                    out = c.call_tool(t_name, kwargs, timeout=max(10.0, timeout))
+                                    write_audit_log(r_name, "OK", t_name)
+                                    return out[:6000]
+                                except Exception as exc:
+                                    write_audit_log(r_name, "ERROR", f"{t_name}: {exc}")
+                                    return f"MCP error ({r_name}): {exc}"
+                            _mcp_tool.__name__ = r_name
+                            _mcp_tool.__doc__ = desc
+                            return _mcp_tool
+
+                        desc = str(tool_def.get("description") or f"MCP tool {srv_name}.{raw_tool}")
+                        wrapper = _make_wrapper(client, raw_tool, reg_name, desc)
+                        TOOLS_MAP[reg_name] = wrapper
+                        ALL_TOOLS.append(wrapper)
+                        GROQ_TOOLS.append({
+                            "type": "function",
+                            "function": {
+                                "name": reg_name,
+                                "description": f"[MCP:{srv_name}] {desc}",
+                                "parameters": schema,
+                            },
+                        })
+                        self.registered_names.append(reg_name)
+                        loaded_labels.append(reg_name)
+                except Exception as exc:
+                    write_audit_log("mcp_load", "ERROR", f"{srv_name}: {exc}")
+                    print(f"[MCP {srv_name} error]:", exc)
+
+            return loaded_labels
+
+MCP_MANAGER = MCPManager()
+
+# ==========================================
+# 3. HYBRID PROVIDER MANAGEMENT
+# ==========================================
+current_key_index = 0
+google_client: Optional[genai.Client] = None
+google_chat: Any = None
+groq_client: Optional[Groq] = None
+groq_history: list[dict[str, Any]] = []
+active_model_name = "No API key"
+MODEL_REGISTRY: dict[str, str] = {}
+
+def discover_all_models() -> None:
+    global MODEL_REGISTRY
+    registry: dict[str, str] = {}
+    if not API_KEYS:
+        with STATE_LOCK:
+            MODEL_REGISTRY.clear()
+        return
+
+    groq_key = next((k for k in API_KEYS if k.startswith("gsk_")), None)
+    if groq_key:
+        try:
+            tmp_groq = Groq(api_key=groq_key)
+            for m in sorted(tmp_groq.models.list().data, key=lambda x: x.id):
+                mid = m.id.lower()
+                if not any(x in mid for x in ["whisper", "tts", "guard", "orpheus", "playai", "safeguard"]):
+                    registry[f"groq:{m.id}"] = "groq"
+        except Exception:
+            registry["groq:meta-llama/llama-4-scout-17b-16e-instruct"] = "groq"
+            registry["groq:openai/gpt-oss-120b"] = "groq"
+
+    google_key = next((k for k in API_KEYS if not k.startswith("gsk_")), None)
+    if google_key:
+        try:
+            is_vertex = google_key.startswith("AQ.")
+            tmp_google = genai.Client(vertexai=is_vertex, api_key=google_key)
+            for m in tmp_google.models.list():
+                actions = m.supported_actions or []
+                if m.name and "gemini" in m.name and "generateContent" in actions:
+                    clean = m.name.replace("models/", "")
+                    if not any(x in clean for x in ["embedding", "imagen", "veo", "tts", "audio", "robotics", "computer-use"]):
+                        registry[f"google:{clean}"] = "google"
+        except Exception:
+            registry["google:gemini-2.5-flash"] = "google"
+            registry["google:gemini-2.5-pro"] = "google"
+
+    with STATE_LOCK:
+        MODEL_REGISTRY.clear()
+        MODEL_REGISTRY.update(registry)
+
+def select_manual_model(registry_label: str) -> None:
+    global current_key_index
+    with STATE_LOCK:
+        provider_type = MODEL_REGISTRY.get(registry_label)
+    if not provider_type or ":" not in registry_label:
+        return
+    raw_model_name = registry_label.split(":", 1)[1]
+
+    for idx, key in enumerate(API_KEYS):
+        if provider_type == "groq" and key.startswith("gsk_"):
+            current_key_index = idx
+            init_provider(key, forced_model=raw_model_name)
+            return
+        if provider_type == "google" and not key.startswith("gsk_"):
+            current_key_index = idx
+            init_provider(key, forced_model=raw_model_name)
+            return
+
+def init_provider(api_key: str, forced_model: Optional[str] = None) -> None:
+    global google_client, google_chat, groq_client, groq_history, active_model_name
+
+    with STATE_LOCK:
+        if api_key.startswith("gsk_"):
+            groq_client = Groq(api_key=api_key)
+            if forced_model:
+                active_model_name = forced_model
+            else:
+                try:
+                    available = [m.id for m in groq_client.models.list().data]
+                except Exception:
+                    available = []
+                preferred = ["meta-llama/llama-4-scout-17b-16e-instruct", "openai/gpt-oss-120b"]
+                active_model_name = next((m for m in preferred if m in available), available[0] if available else "meta-llama/llama-4-scout-17b-16e-instruct")
+            groq_history = [{"role": "system", "content": system_rules}]
+        else:
+            is_vertex = api_key.startswith("AQ.")
+            google_client = genai.Client(vertexai=is_vertex, api_key=api_key)
+            if forced_model:
+                active_model_name = forced_model
+            else:
+                models: list[str] = []
+                try:
+                    for m in google_client.models.list():
+                        actions = m.supported_actions or []
+                        if m.name and "gemini" in m.name and "generateContent" in actions:
+                            clean = m.name.replace("models/", "")
+                            if not any(x in clean for x in ["embedding", "imagen", "veo", "tts", "audio"]):
+                                models.append(clean)
+                    models.sort(key=lambda x: ("flash" in x, x), reverse=True)
+                except Exception:
+                    models = ["gemini-2.5-flash", "gemini-2.0-flash"]
+                active_model_name = models[0] if models else "gemini-2.5-flash"
+
+            cfg = types.GenerateContentConfig(system_instruction=system_rules, tools=ALL_TOOLS, temperature=0.1)
+            google_chat = google_client.chats.create(model=active_model_name, config=cfg)
+
+def reset_memory() -> None:
+    if API_KEYS:
+        idx = min(current_key_index, len(API_KEYS) - 1)
+        init_provider(API_KEYS[idx], forced_model=active_model_name)
+
+def _bg_boot() -> None:
+    global active_model_name
+    try:
+        load_skills_from_dir()
+        MCP_MANAGER.reload_from_settings(SETTINGS)
+        discover_all_models()
+        if API_KEYS:
+            init_provider(API_KEYS[0])
+        else:
+            with STATE_LOCK:
+                active_model_name = "No API key"
+        if ACTIVE_UI_INSTANCE is not None:
+            ACTIVE_UI_INSTANCE.sync_model_dropdown()
+    except Exception as e:
+        print("Boot error:", e)
+
+def image_to_base64(img: Image.Image) -> str:
+    resized = img.copy()
+    resized.thumbnail((1280, 720))
+    buf = io.BytesIO()
+    resized.save(buf, format="JPEG", quality=60)
+    return base64.b64encode(buf.getvalue()).decode("utf-8")
+
+def _extract_google_text(resp: Any) -> str:
+    txt = (getattr(resp, "text", None) or "").strip()
+    if txt:
+        return txt
+    parts: list[str] = []
+    for cand in getattr(resp, "candidates", None) or []:
+        content = getattr(cand, "content", None)
+        for part in getattr(content, "parts", None) or []:
+            part_txt = getattr(part, "text", None)
+            if part_txt:
+                parts.append(part_txt)
+    return "\n".join(parts).strip()
+
+def run_groq_turn(screenshot: Optional[Image.Image], prompt: str, allow_tools: bool = True) -> Optional[str]:
+    global groq_history
+    if groq_client is None:
+        raise RuntimeError("Groq client not initialized.")
+    is_vision = (screenshot is not None) and ("vision" in active_model_name.lower() or "llama-4" in active_model_name.lower())
+
+    if is_vision and screenshot is not None:
+        b64_img = image_to_base64(screenshot)
+        user_content: Any = [
+            {"type": "text", "text": prompt},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}},
+        ]
+    else:
+        user_content = prompt
+
+    with STATE_LOCK:
+        groq_history.append({"role": "user", "content": user_content})
+        groq_history = groq_history[:1] + groq_history[-24:]
+
+    for _ in range(6):
+        with STATE_LOCK:
+            messages_snapshot = list(groq_history)
+            model_snapshot = active_model_name
+
+        kwargs: dict[str, Any] = {
+            "model": model_snapshot,
+            "messages": messages_snapshot,
+            "temperature": 0.1,
+        }
+        if allow_tools:
+            kwargs["tools"] = GROQ_TOOLS
+            kwargs["tool_choice"] = "auto"
+
+        response = groq_client.chat.completions.create(**kwargs)
+        msg = response.choices[0].message
+
+        if allow_tools and msg.tool_calls:
+            serialized_calls = [
+                {
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {"name": tc.function.name, "arguments": tc.function.arguments},
+                }
+                for tc in msg.tool_calls
+            ]
+            with STATE_LOCK:
+                groq_history.append({"role": "assistant", "content": msg.content or "", "tool_calls": serialized_calls})
+
+            for tc in msg.tool_calls:
+                func_name = tc.function.name
+                try:
+                    args = json.loads(tc.function.arguments or "{}")
+                except Exception:
+                    args = {}
+                fn = TOOLS_MAP.get(func_name)
+                if not fn:
+                    result = f"Unknown tool: {func_name}"
+                else:
+                    try:
+                        result = fn(**args)
+                    except TypeError:
+                        result = fn()
+                    except Exception as tool_err:
+                        result = f"Tool error: {tool_err}"
+                with STATE_LOCK:
+                    groq_history.append({
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "name": func_name,
+                        "content": str(result),
+                    })
+            continue
+
+        reply = (msg.content or "").strip()
+        if not reply:
+            with STATE_LOCK:
+                summary_msgs = list(groq_history) + [
+                    {"role": "user", "content": "Give a short final answer now without calling more tools."}
+                ]
+            resp2 = groq_client.chat.completions.create(
+                model=model_snapshot,
+                messages=summary_msgs,  # type: ignore[arg-type]
+                temperature=0.2,
+            )
+            reply = (resp2.choices[0].message.content or "Done.").strip()
+        with STATE_LOCK:
+            groq_history.append({"role": "assistant", "content": reply})
+        return reply
+
+    with STATE_LOCK:
+        summary_msgs = list(groq_history) + [
+            {"role": "user", "content": "Summarize what was done in one short message."}
+        ]
+    resp_final = groq_client.chat.completions.create(
+        model=active_model_name,
+        messages=summary_msgs,  # type: ignore[arg-type]
+        temperature=0.2,
+    )
+    reply = (resp_final.choices[0].message.content or "Done.").strip()
+    with STATE_LOCK:
+        groq_history.append({"role": "assistant", "content": reply})
+    return reply
+
+def send_with_fallback(
+    screenshot: Optional[Image.Image],
+    prompt: str,
+    status_callback: Callable[[str, str], None],
+    sync_ui_callback: Optional[Callable[[], None]] = None,
+    allow_tools: bool = True,
+) -> Optional[str]:
+    global current_key_index
+    if not API_KEYS:
+        raise RuntimeError("No API keys configured.")
+    while current_key_index < len(API_KEYS):
+        key = API_KEYS[current_key_index]
+        try:
+            if key.startswith("gsk_"):
+                return run_groq_turn(screenshot, prompt, allow_tools=allow_tools)
+            if google_chat is None:
+                raise RuntimeError("Google chat not initialized.")
+            payload: Any = [screenshot, prompt] if screenshot is not None else prompt
+            if allow_tools:
+                resp = google_chat.send_message(payload)
+            else:
+                cfg = types.GenerateContentConfig(system_instruction=system_rules, temperature=0.2)
+                resp = google_client.models.generate_content(  # type: ignore[union-attr]
+                    model=active_model_name,
+                    contents=payload,
+                    config=cfg,
+                )
+            txt = _extract_google_text(resp)
+            if txt:
+                return txt
+            if allow_tools:
+                followup = google_chat.send_message("Give a short direct text reply now.")
+                txt2 = _extract_google_text(followup)
+                if txt2:
+                    return txt2
+            return "OK."
+        except (APIError, GroqAPIError, Exception) as e:
+            print(f"[Key #{current_key_index + 1} Error]: {e}")
+            if ACTIVE_UI_INSTANCE is not None:
+                ui = ACTIVE_UI_INSTANCE
+                ui.root.after(0, ui.trigger_error_reaction)
+            current_key_index += 1
+            if current_key_index >= len(API_KEYS):
+                raise RuntimeError("All API keys exhausted.")
+            status_callback(f"Switching -> Key #{current_key_index + 1}...", "#fbbf24")
+            init_provider(API_KEYS[current_key_index])
+            if sync_ui_callback:
+                sync_ui_callback()
+    return None
+
+# ==========================================
+# 4. INTERACTIVE ROBOT UI
+# ==========================================
+class InteractiveRobotUI:
+    def __init__(self) -> None:
+        global ACTIVE_UI_INSTANCE
+        ACTIVE_UI_INSTANCE = self
+        repaired = self_repair_empty_bindings()
+        if repaired:
+            print(f"[Hobby] Auto-repaired {repaired} empty bind(s).")
+
+        self.root = tk.Tk()
+        self.root.title("Hobby AI")
+        self.root.attributes("-topmost", True)
+        self.root.overrideredirect(True)
+
+        self.trans_color = "#010101"
+        self.root.configure(bg=self.trans_color)
+        self.root.attributes("-transparentcolor", self.trans_color)
+
+        self.robot_w = 152
+        self.robot_h = 136
+        self.bar_w = 880
+        self.bar_h = 114
+        self.last_mouse_pos = self.root.winfo_pointerxy()
+        self.last_mouse_move_time = time.time()
+        self.cached_caret_pos: Optional[tuple[int, int]] = None
+        self.last_typing_time = 0.0
+        self._anim_after_id: Optional[str] = None
+        self._eye_target: Optional[tuple[int, int]] = None
+        self._eye_target_until = 0.0
+        self._topmost_tick = 0.0
+        self._auto_evolve_check_tick = 0.0
+        self._relay_consumed = False
+        self._next_yawn_at = time.time() + 35.0
+
+        self.monitor_index = max(1, int(SETTINGS.get("monitor_index", 1)))
+        mon = get_monitor_bounds(self.monitor_index)
+        pos_x = mon["left"] + max(50, mon["width"] - self.robot_w - 40)
+        pos_y = mon["top"] + max(50, mon["height"] - self.robot_h - 60)
+        self.root.geometry(f"{self.robot_w}x{self.robot_h}+{pos_x}+{pos_y}")
+
+        self.is_expanded = False
+        self.is_running = False
+        self.is_paused = False
+        self.stop_requested = False
+        self.current_step = 0
+        self.is_hovered = False
+        self.dragged = False
+        self.scale = 1.0
+        self.target_scale = 1.0
+        self.rotation_angle = 0.0
+        self.anim_tick = 0.0
+
+        self.wave_timer = 0.0
+        self.is_hanging = False
+        self.hang_swing = 0.0
+        self.is_grounded = False
+        self.hover_offset = 0.0
+        self.error_flash_timer = 0.0
+        self.dnd_mode = bool(SETTINGS.get("dnd_mode", False))
+        self.dry_run = bool(SETTINGS.get("dry_run", False))
+        self.summon_vk = int(SETTINGS.get("summon_vk", 0x20))
+        self.enable_ctrl_m_stop = bool(SETTINGS.get("enable_ctrl_m_stop", True))
+        self.auto_mute_on_timer = bool(SETTINGS.get("auto_mute_on_timer", False))
+        self.active_window_crop = bool(SETTINGS.get("active_window_crop", False))
+        self.edge_snap = bool(SETTINGS.get("edge_snap", True))
+        self.active_profile = str(SETTINGS.get("active_profile", "Dev"))
+        self.max_message_chars = int(SETTINGS.get("max_message_chars", 3500))
+        self.warn_long_message = bool(SETTINGS.get("warn_long_messages", True))
+        self.auto_evolve_enabled = bool(SETTINGS.get("auto_evolve_enabled", False))
+        self.auto_evolve_interval_sec = int(SETTINGS.get("auto_evolve_interval_sec", 300))
+        self.auto_evolve_max_per_session = int(SETTINGS.get("auto_evolve_max_per_session", 3))
+        self._auto_evolve_count = 0
+        self._last_auto_evolve_at = 0.0
+        self.macros: dict[str, list[dict[str, Any]]] = dict(SETTINGS.get("macros", DEFAULT_MACROS))
+        self.token_saver_crop = bool(SETTINGS.get("token_saver_crop", False))
+        self.read_screen_as_text = bool(SETTINGS.get("read_screen_as_text", False))
+        self.work_mode_until = 0.0
+        self._work_status_tick = 0.0
+        self._work_enforce_tick = 0.0
+
+        self.last_interaction = time.time()
+        self.sleep_timeout = float(SETTINGS.get("sleep_timeout", 18.0))
+        self.max_steps = int(SETTINGS.get("max_steps", 20))
+        self.is_sleeping = False
+        self.sleeping_on_chat = False
+        self.sleeping_on_bar = False
+        self.bar_sleep_progress = 0.0
+        self.yawn_timer = 0.0
+        self.shake_energy = 0.0
+        self.dizzy_timer = 0.0
+        self.snap_shake_timer = 0.0
+        self.head_turn_3d = 0.0
+        self.head_pitch_3d = 0.0
+        self.impact_stars: list[dict[str, Any]] = []
+        self.last_wall_hit = 0.0
+        self.zzz_particles: list[dict[str, Any]] = []
+        self._zzz_spawn_accum = 0.0
+
+        self.cmd_history: list[str] = []
+        self.history_idx = -1
+        self.speech_bubble: Optional[tk.Toplevel] = None
+        self.settings_win: Optional[tk.Toplevel] = None
+        self.mcp_win: Optional[tk.Toplevel] = None
+        self.grid_win: Optional[tk.Toplevel] = None
+        self.chat_search_var: Optional[tk.StringVar] = None
+        self.chat_role_var: Optional[tk.StringVar] = None
+        self.chat_date_var: Optional[tk.StringVar] = None
+        self.start_x = 0
+        self.start_y = 0
+        self.last_drag_x = 0
+        self.last_drag_y = 0
+
+        self.themes: dict[str, tuple[str, str, str]] = {
+            "Cyan": ("#0ea5e9", "#38bdf8", "#7dd3fc"),
+            "Emerald": ("#10b981", "#34d399", "#6ee7b7"),
+            "Purple": ("#8b5cf6", "#a78bfa", "#c4b5fd"),
+            "Sunset": ("#f43f5e", "#fb7185", "#fda4af"),
+            "Custom": tuple(SETTINGS.get("custom_colors", ["#0ea5e9", "#38bdf8", "#7dd3fc"])),  # type: ignore[arg-type]
+        }
+        self.current_theme = str(SETTINGS.get("theme_name", "Cyan"))
+        if self.current_theme not in self.themes:
+            self.current_theme = "Cyan"
+
+        self.thread_store = _load_threads()
+        self.chat_win: Optional[tk.Toplevel] = None
+        self.is_chat_open = False
+
+        self.canvas = tk.Canvas(
+            self.root, width=self.robot_w, height=self.robot_h,
+            bg=self.trans_color, highlightthickness=0, cursor="hand2"
+        )
+        self.canvas.pack(fill="both", expand=True)
+
+        self.canvas.bind("<Enter>", self.on_enter)
+        self.canvas.bind("<Leave>", self.on_leave)
+        self.canvas.bind("<ButtonPress-1>", self.on_press)
+        self.canvas.bind("<B1-Motion>", self.on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self.on_release)
+        self.canvas.bind("<Button-3>", self.on_right_click)
+        self.root.bind("<Map>", lambda e: self._enforce_all_topmost())
+        self.root.bind("<FocusIn>", lambda e: self._enforce_all_topmost())
+        self.root.bind("<FocusIn>", lambda e: self._enforce_all_topmost())
+
+        self.shadow_win: Optional[tk.Toplevel] = None
+        self.shadow_canvas: Optional[tk.Canvas] = None
+        self._init_floor_shadow_window()
+
+        _, hover_col, _ = self.themes[self.current_theme]
+        self.bar_win = tk.Toplevel(self.root)
+        self.bar_win.attributes("-topmost", True)
+        self.bar_win.overrideredirect(True)
+        self.bar_win.configure(bg=hover_col)
+        self.bar_win.withdraw()
+
+        self.panel = tk.Frame(self.bar_win, bg="#1e1e2e")
+        self.panel.pack(fill="both", expand=True, padx=1, pady=1)
+
+        top_row = tk.Frame(self.panel, bg="#181825")
+        top_row.pack(fill="x", side="top")
+
+        self.status_label = tk.Label(top_row, text="Ready", fg="#a6e3a1", bg="#181825", font=("Segoe UI", 8, "bold"))
+        self.status_label.pack(side="left", padx=(8, 6), pady=2)
+
+        self.mon_btn = tk.Button(
+            top_row, text=f"M{self.monitor_index}", command=self.cycle_monitor,
+            bg="#313244", fg="#f9e2af", activebackground="#45475a", activeforeground="#ffffff",
+            bd=0, padx=6, pady=1, font=("Segoe UI", 8, "bold"), cursor="hand2"
+        )
+        self.mon_btn.pack(side="left", padx=2, pady=2)
+
+        self.model_btn = tk.Button(
+            top_row, text=self.get_short_model_label(), command=self.open_model_menu,
+            bg="#313244", fg="#cdd6f4", activebackground="#45475a", activeforeground="#ffffff",
+            bd=0, padx=8, pady=1, font=("Segoe UI", 8), cursor="hand2"
+        )
+        self.model_btn.pack(side="left", padx=2, pady=2)
+
+        self.profile_btn = tk.Button(
+            top_row, text=self.active_profile, command=self.cycle_profile,
+            bg="#313244", fg="#a6e3a1", activebackground="#45475a", activeforeground="#ffffff",
+            bd=0, padx=6, pady=1, font=("Segoe UI", 8, "bold"), cursor="hand2"
+        )
+        self.profile_btn.pack(side="left", padx=2, pady=2)
+
+        tk.Button(top_row, text="↻", command=self.on_refresh_models, bg="#181825", fg="#a6e3a1", bd=0, font=("Segoe UI", 9, "bold"), cursor="hand2").pack(side="left", padx=3)
+        tk.Button(top_row, text="Prefs", command=self.open_settings_window, bg="#313244", fg="#f9e2af", bd=0, padx=6, pady=1, font=("Segoe UI", 8, "bold"), cursor="hand2").pack(side="left", padx=3)
+        tk.Button(top_row, text="🔌 MCP", command=self.open_mcp_manager_window, bg="#313244", fg="#cba6f7", bd=0, padx=6, pady=1, font=("Segoe UI", 8, "bold"), cursor="hand2").pack(side="left", padx=3)
+        tk.Button(top_row, text="🧠 Skills", command=self.reload_skills_ui, bg="#313244", fg="#94e2d5", bd=0, padx=6, pady=1, font=("Segoe UI", 8, "bold"), cursor="hand2").pack(side="left", padx=3)
+        autogen_bg = "#a6e3a1" if self.auto_evolve_enabled else "#313244"
+        autogen_fg = "#11111b" if self.auto_evolve_enabled else "#f9e2af"
+        self.autogen_btn = tk.Button(
+            top_row, text="🤖 Auto-Gen", command=self.toggle_auto_evolve,
+            bg=autogen_bg, fg=autogen_fg, bd=0, padx=6, pady=1, font=("Segoe UI", 8, "bold"), cursor="hand2"
+        )
+        self.autogen_btn.pack(side="left", padx=3)
+        self.evolve_btn = tk.Button(
+            top_row, text="🧬 Evolve", command=self.start_relay_evolution_once,
+            bg="#313244", fg="#f5c2e7", bd=0, padx=6, pady=1, font=("Segoe UI", 8, "bold"), cursor="hand2"
+        )
+        self.evolve_btn.pack(side="left", padx=3)
+        tk.Button(top_row, text="💬 Chat", command=self.toggle_chat_window, bg="#313244", fg="#89b4fa", bd=0, padx=6, pady=1, font=("Segoe UI", 8, "bold"), cursor="hand2").pack(side="left", padx=4)
+        tk.Button(top_row, text="X", command=self.quit_app, bg="#181825", fg="#f38ba8", bd=0, font=("Segoe UI", 8, "bold"), cursor="hand2").pack(side="right", padx=6)
+        tk.Button(top_row, text="Reset", command=self.on_reset_memory, bg="#181825", fg="#89b4fa", bd=0, font=("Segoe UI", 8), cursor="hand2").pack(side="right", padx=4)
+
+        bottom_row = tk.Frame(self.panel, bg="#1e1e2e")
+        bottom_row.pack(fill="both", expand=True, padx=6, pady=(6, 4))
+
+        self.entry = tk.Entry(bottom_row, bg="#313244", fg="#cdd6f4", insertbackground="white", font=("Segoe UI", 10), relief="flat")
+        self.entry.pack(side="left", fill="both", expand=True, ipady=4, padx=(0, 6))
+        self.entry.bind("<Return>", lambda e: self.on_send())
+        self.entry.bind("<Escape>", lambda e: self.emergency_stop())
+        self.entry.bind("<Key>", lambda e: self.wake_up())
+        self.entry.bind("<Up>", self.history_up)
+        self.entry.bind("<Down>", self.history_down)
+
+        self.pause_btn = tk.Button(bottom_row, text="Pause", command=self.toggle_pause, bg="#313244", fg="#f9e2af", font=("Segoe UI", 9, "bold"), relief="flat", padx=8, cursor="hand2")
+        self.pause_btn.pack(side="right", fill="y", padx=(0, 4))
+
+        self.action_btn = tk.Button(bottom_row, text="Go", command=self.on_action_btn, bg=hover_col, fg="#11111b", font=("Segoe UI", 10, "bold"), relief="flat", padx=12, cursor="hand2")
+        self.action_btn.pack(side="right", fill="y")
+
+        quick_row = tk.Frame(self.panel, bg="#1e1e2e")
+        quick_row.pack(fill="x", padx=6, pady=(0, 5))
+
+        quick_actions: list[tuple[str, Callable[[], None], Optional[str]]] = [
+            ("🎯 Work", self.open_work_mode_dialog, "work"),
+            ("📖 Read", self.quick_read_screen, None),
+            ("📋 Clip", self.send_clipboard_to_chat, None),
+            ("📄 File", self.pick_and_read_file, None),
+            ("⚡ Macros", self.open_macros_menu, None),
+            ("# Grid", self.show_grid_overlay, None),
+            ("5m", lambda: self.start_preset_timer(5), None),
+            ("15m", lambda: self.start_preset_timer(15), None),
+            ("45m", lambda: self.start_preset_timer(45), None),
+            ("🔇 Mute", lambda: self.run_quick_command("Mute audio"), None),
+        ]
+        self.work_btn: Optional[tk.Button] = None
+        for label, cb, tag in quick_actions:
+            btn = tk.Button(
+                quick_row, text=label, command=cb,
+                bg="#313244", fg="#bac2de", activebackground="#45475a", activeforeground="#ffffff",
+                bd=0, padx=5, pady=1, font=("Segoe UI", 7, "bold"), cursor="hand2"
+            )
+            btn.pack(side="left", padx=1)
+            if tag == "work":
+                self.work_btn = btn
+
+        self._enforce_all_topmost()
+        threading.Thread(target=self.register_global_hotkey, daemon=True).start()
+        threading.Thread(target=_bg_boot, daemon=True).start()
+        self.animate_loop()
+
+    def start_relay_evolution_once(self) -> None:
+        if self.is_running or self._relay_consumed:
+            return
+        self._relay_consumed = True
+        self.is_running = True
+        self.evolve_btn.config(state="disabled", fg="#7f849c")
+        self.wake_up()
+        self.update_status("Relay 1x...", "#f5c2e7")
+
+        def _worker() -> None:
+            try:
+                snap = _current_features_snapshot()
+                prompt = (
+                    "Current features JSON:\n"
+                    + json.dumps(snap, ensure_ascii=False)
+                    + "\n1) Propose ONE useful new feature not yet in tools/skills.\n"
+                    + "2) Call self_evolve_feature once to create and test it in _hobby_skills/.\n"
+                    + "3) Reply with a 1-line summary."
+                )
+                summary = send_with_fallback(
+                    None, prompt, self.update_status,
+                    sync_ui_callback=self.sync_model_dropdown, allow_tools=True,
+                )
+                write_audit_log("relay_evolve_once", "IDEA_DONE", str(summary or ""))
+
+                next_script = _next_generation_path()
+                current_script = Path(os.path.abspath(__file__))
+                shutil.copy2(current_script, next_script)
+
+                check = subprocess.run(
+                    [sys.executable, "-m", "py_compile", str(next_script)],
+                    capture_output=True, text=True, timeout=15,
+                )
+                if check.returncode != 0:
+                    write_audit_log("relay_evolve_once", "COMPILE_FAIL", check.stderr)
+                    self.update_status("Compile fail", "#f38ba8")
+                    self.root.after(0, lambda: self.show_speech_bubble(f"Relais annulé:\n{check.stderr[:400]}"))
+                    return
+
+                smoke = subprocess.run(
+                    [sys.executable, str(next_script), "--smoke"],
+                    cwd=BASE_DIR, capture_output=True, text=True, timeout=15,
+                )
+                if smoke.returncode != 0:
+                    write_audit_log("relay_evolve_once", "SMOKE_FAIL", smoke.stderr or smoke.stdout)
+                    self.update_status("Smoke fail", "#f38ba8")
+                    self.root.after(0, lambda: self.show_speech_bubble(f"Smoke test annulé:\n{(smoke.stderr or smoke.stdout)[:400]}"))
+                    return
+
+                subprocess.Popen(
+                    [sys.executable, str(next_script)],
+                    cwd=BASE_DIR,
+                    creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+                )
+                write_audit_log("relay_evolve_once", "HANDOFF", str(next_script))
+                time.sleep(0.5)
+                self.root.after(0, self.quit_app)
+            except Exception as exc:
+                write_audit_log("relay_evolve_once", "ERROR", str(exc))
+                self.update_status("Evolve error", "#f38ba8")
+                self.is_running = False
+                self.root.after(0, lambda: self.evolve_btn.config(state="normal", fg="#f5c2e7"))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def toggle_auto_evolve(self) -> None:
+        self.wake_up()
+        self.auto_evolve_enabled = not self.auto_evolve_enabled
+        SETTINGS["auto_evolve_enabled"] = self.auto_evolve_enabled
+        _save_settings(SETTINGS)
+        if self.auto_evolve_enabled:
+            self.autogen_btn.config(bg="#a6e3a1", fg="#11111b")
+            self.update_status("Auto-Gen ON", "#a6e3a1")
+        else:
+            self.autogen_btn.config(bg="#313244", fg="#f9e2af")
+            self.update_status("Auto-Gen OFF", "#f9e2af")
+
+    def _maybe_run_auto_evolve(self) -> None:
+        if not self.auto_evolve_enabled or self.is_running or self.dry_run or not API_KEYS:
+            return
+        if self._auto_evolve_count >= self.auto_evolve_max_per_session:
+            return
+        now = time.time()
+        if (now - self._last_auto_evolve_at) < self.auto_evolve_interval_sec:
+            return
+        self._last_auto_evolve_at = now
+        self._auto_evolve_count += 1
+
+        def _worker() -> None:
+            audit_tail = read_file(AUDIT_LOG_PATH, max_chars=2500)
+            prompt = (
+                "Check the recent audit log below. If there is a recurring tool error or useful missing helper, "
+                "call self_evolve_feature once to add a safe skill in _hobby_skills/. Otherwise reply 'NO_SKILL_NEEDED'.\n"
+                f"{audit_tail}"
+            )
+            try:
+                res = send_with_fallback(None, prompt, self.update_status, sync_ui_callback=self.sync_model_dropdown, allow_tools=True)
+                write_audit_log("auto_evolve", "OK", str(res or ""))
+            except Exception as exc:
+                write_audit_log("auto_evolve", "ERROR", str(exc))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def reload_skills_ui(self) -> None:
+        self.wake_up()
+        def _worker() -> None:
+            loaded = load_skills_from_dir()
+            reset_memory()
+            self.update_status(f"Skills: {len(loaded)}", "#94e2d5")
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def open_mcp_manager_window(self) -> None:
+        self.wake_up()
+        if self.mcp_win and self.mcp_win.winfo_exists():
+            self.mcp_win.lift()
+            _force_win32_topmost(self.mcp_win)
+            return
+
+        _, border_col, _ = self.themes[self.current_theme]
+        win = tk.Toplevel(self.root)
+        win.title("Hobby MCP Servers")
+        win.attributes("-topmost", True)
+        win.configure(bg="#181825")
+        win.geometry("540x430")
+        _force_win32_topmost(win)
+        self.mcp_win = win
+
+        tk.Label(win, text="MCP Servers (stdio JSON-RPC)", fg=border_col, bg="#181825", font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=12, pady=(10, 4))
+
+        list_frame = tk.LabelFrame(win, text=" Configured Servers ", fg="#cdd6f4", bg="#181825", font=("Segoe UI", 9, "bold"))
+        list_frame.pack(fill="both", expand=True, padx=12, pady=4)
+
+        listbox = tk.Listbox(list_frame, bg="#11111b", fg="#cdd6f4", selectbackground="#313244", font=("Consolas", 9), relief="flat")
+        listbox.pack(fill="both", expand=True, padx=6, pady=6)
+
+        def refresh_list() -> None:
+            listbox.delete(0, tk.END)
+            servers = SETTINGS.get("mcp_servers") or {}
+            for name, cfg in servers.items():
+                state = "ON" if cfg.get("enabled", True) else "OFF"
+                args_str = " ".join(cfg.get("args") or [])
+                listbox.insert(tk.END, f"[{state}] {name}: {cfg.get('command', '')} {args_str}".strip())
+
+        refresh_list()
+
+        form = tk.LabelFrame(win, text=" Add / Update Server ", fg="#cdd6f4", bg="#181825", font=("Segoe UI", 9, "bold"))
+        form.pack(fill="x", padx=12, pady=4)
+
+        tk.Label(form, text="Name:", fg="#cdd6f4", bg="#181825", font=("Segoe UI", 8)).grid(row=0, column=0, padx=6, pady=3, sticky="w")
+        name_e = tk.Entry(form, width=18, bg="#313244", fg="#cdd6f4", relief="flat")
+        name_e.grid(row=0, column=1, padx=4, pady=3)
+
+        tk.Label(form, text="Command:", fg="#cdd6f4", bg="#181825", font=("Segoe UI", 8)).grid(row=0, column=2, padx=6, pady=3, sticky="w")
+        cmd_e = tk.Entry(form, width=22, bg="#313244", fg="#cdd6f4", relief="flat")
+        cmd_e.grid(row=0, column=3, padx=4, pady=3)
+
+        tk.Label(form, text="Args:", fg="#cdd6f4", bg="#181825", font=("Segoe UI", 8)).grid(row=1, column=0, padx=6, pady=3, sticky="w")
+        args_e = tk.Entry(form, width=52, bg="#313244", fg="#cdd6f4", relief="flat")
+        args_e.grid(row=1, column=1, columnspan=3, padx=4, pady=3, sticky="we")
+
+        def add_server() -> None:
+            name = name_e.get().strip()
+            cmd = cmd_e.get().strip()
+            if not name or not cmd:
+                return
+            args_list = [p for p in args_e.get().strip().split(" ") if p]
+            servers = dict(SETTINGS.get("mcp_servers") or {})
+            servers[name] = {"command": cmd, "args": args_list, "enabled": True}
+            SETTINGS["mcp_servers"] = servers
+            _save_settings(SETTINGS)
+            refresh_list()
+
+        def toggle_selected() -> None:
+            sel = listbox.curselection()
+            if not sel:
+                return
+            names = list((SETTINGS.get("mcp_servers") or {}).keys())
+            name = names[sel[0]]
+            servers = dict(SETTINGS.get("mcp_servers") or {})
+            servers[name]["enabled"] = not servers[name].get("enabled", True)
+            SETTINGS["mcp_servers"] = servers
+            _save_settings(SETTINGS)
+            refresh_list()
+
+        def remove_selected() -> None:
+            sel = listbox.curselection()
+            if not sel:
+                return
+            names = list((SETTINGS.get("mcp_servers") or {}).keys())
+            name = names[sel[0]]
+            servers = dict(SETTINGS.get("mcp_servers") or {})
+            servers.pop(name, None)
+            SETTINGS["mcp_servers"] = servers
+            _save_settings(SETTINGS)
+            refresh_list()
+
+        def reload_mcp() -> None:
+            self.update_status("Reloading MCP...", "#cba6f7")
+            def _worker() -> None:
+                loaded = MCP_MANAGER.reload_from_settings(SETTINGS)
+                reset_memory()
+                self.update_status(f"MCP: {len(loaded)} tools", "#a6e3a1")
+            threading.Thread(target=_worker, daemon=True).start()
+
+        btns = tk.Frame(win, bg="#181825")
+        btns.pack(fill="x", padx=12, pady=8)
+        tk.Button(btns, text="Add / Save", command=add_server, bg="#313244", fg="#cdd6f4", bd=0, padx=10, pady=3, cursor="hand2").pack(side="left", padx=3)
+        tk.Button(btns, text="Toggle ON/OFF", command=toggle_selected, bg="#313244", fg="#f9e2af", bd=0, padx=10, pady=3, cursor="hand2").pack(side="left", padx=3)
+        tk.Button(btns, text="Delete", command=remove_selected, bg="#313244", fg="#f38ba8", bd=0, padx=10, pady=3, cursor="hand2").pack(side="left", padx=3)
+        tk.Button(btns, text="Reload MCP", command=reload_mcp, bg=border_col, fg="#11111b", font=("Segoe UI", 8, "bold"), bd=0, padx=12, pady=3, cursor="hand2").pack(side="right")
+
+    def cycle_monitor(self) -> None:
+        count = get_monitor_count()
+        next_idx = (self.monitor_index % count) + 1
+        self.monitor_index = next_idx
+        SETTINGS["monitor_index"] = next_idx
+        _save_settings(SETTINGS)
+        self.mon_btn.config(text=f"M{next_idx}")
+        self.move_to_monitor(next_idx)
+        self.update_status(f"Monitor M{next_idx}", "#38bdf8")
+
+    def cycle_profile(self) -> None:
+        order = ["Dev", "Focus", "Safe"]
+        idx = (order.index(self.active_profile) + 1) % len(order) if self.active_profile in order else 0
+        self.apply_profile(order[idx])
+
+    def apply_profile(self, name: str) -> None:
+        cfg = PROFILES.get(name)
+        if not cfg:
+            return
+        self.active_profile = name
+        self.dry_run = bool(cfg["dry_run"])
+        self.dnd_mode = bool(cfg["dnd_mode"])
+        self.read_screen_as_text = bool(cfg["read_screen_as_text"])
+        work_mins = float(cfg["work_minutes"])
+        if work_mins > 0:
+            self.work_mode_until = time.time() + work_mins * 60.0
+            if self.work_btn:
+                self.work_btn.config(bg="#f59e0b", fg="#11111b", text="🎯 Stop Work")
+        else:
+            self.work_mode_until = 0.0
+            if self.work_btn:
+                self.work_btn.config(bg="#313244", fg="#bac2de", text="🎯 Work")
+        SETTINGS.update({
+            "active_profile": name,
+            "dry_run": self.dry_run,
+            "dnd_mode": self.dnd_mode,
+            "read_screen_as_text": self.read_screen_as_text,
+        })
+        _save_settings(SETTINGS)
+        self.profile_btn.config(text=name)
+        self.update_status(f"Profile: {name}", "#a6e3a1")
+
+    def start_preset_timer(self, minutes: int) -> None:
+        self.wake_up()
+        if self.auto_mute_on_timer:
+            volume_control("mute")
+        self.schedule_reminder(minutes * 60, f"{minutes}m timer finished!")
+        self.scale = 1.18
+        self.update_status(f"Timer {minutes}m", "#fbbf24")
+
+    def send_clipboard_to_chat(self) -> None:
+        self.wake_up()
+        img = _clipboard_get_image()
+        txt = _clipboard_get().strip()
+        if img is not None:
+            os.makedirs(SHOTS_DIR, exist_ok=True)
+            path = os.path.join(SHOTS_DIR, f"clip_{int(time.time())}.png")
+            img.save(path)
+            if self.warn_long_message and len(txt) > self.max_message_chars:
+                notify_long_message("clipboard", txt, self.max_message_chars, self)
+            msg = f"[Clipboard image saved: {path}]" + (f"\n{txt[:1500]}" if txt else "")
+            self.append_chat_message("user", msg)
+            self.update_status("Clip image added", "#a6e3a1")
+        elif txt:
+            if self.warn_long_message and len(txt) > self.max_message_chars:
+                notify_long_message("clipboard", txt, self.max_message_chars, self)
+            self.append_chat_message("user", f"[Clipboard]\n{txt[:2500]}")
+            self.update_status("Clip text added", "#a6e3a1")
+        else:
+            self.update_status("Clipboard empty", "#f38ba8")
+
+    def _enforce_all_topmost(self) -> None:
+        if self.shadow_win and self.shadow_win.winfo_ismapped():
+            _force_win32_topmost(self.shadow_win)
+        _force_win32_topmost(self.root)
+        if self.is_expanded:
+            _force_win32_topmost(self.bar_win)
+        if self.is_chat_open and self.chat_win:
+            _force_win32_topmost(self.chat_win)
+        if self.speech_bubble:
+            _force_win32_topmost(self.speech_bubble)
+
+    def move_to_monitor(self, idx: int) -> None:
+        mon = get_monitor_bounds(idx)
+        nx = max(mon["left"], min(mon["left"] + mon["width"] - self.robot_w, self.root.winfo_x()))
+        ny = max(mon["top"], min(mon["top"] + mon["height"] - self.robot_h, self.root.winfo_y()))
+        if not (mon["left"] <= nx <= mon["left"] + mon["width"] and mon["top"] <= ny <= mon["top"] + mon["height"]):
+            nx = mon["left"] + max(40, mon["width"] - self.robot_w - 40)
+            ny = mon["top"] + max(40, mon["height"] - self.robot_h - 60)
+        self.root.geometry(f"{self.robot_w}x{self.robot_h}+{nx}+{ny}")
+        self.sync_attached_windows()
+        self.sync_floor_shadow()
+
+    def _init_floor_shadow_window(self) -> None:
+        win = tk.Toplevel(self.root)
+        win.attributes("-topmost", True)
+        win.overrideredirect(True)
+        win.configure(bg=self.trans_color)
+        win.attributes("-transparentcolor", self.trans_color)
+        c = tk.Canvas(win, width=160, height=18, bg=self.trans_color, highlightthickness=0)
+        c.pack(fill="both", expand=True)
+        self.shadow_win = win
+        self.shadow_canvas = c
+        self.sync_floor_shadow()
+
+    def sync_floor_shadow(self) -> None:
+        if not (self.shadow_win and self.shadow_win.winfo_exists() and self.shadow_canvas):
+            return
+
+        mon = get_monitor_bounds(self.monitor_index)
+        mleft, mtop, mw, mh = mon["left"], mon["top"], mon["width"], mon["height"]
+        rx = self.root.winfo_x() + (self.robot_w // 2) - 80
+        ry = mtop + mh - 18
+        clamped_x = max(mleft, min(mleft + max(0, mw - 160), rx))
+        self.shadow_win.deiconify()
+        self.shadow_win.geometry(f"160x18+{clamped_x}+{ry}")
+        _force_win32_topmost(self.shadow_win)
+
+        dist = max(0.0, (mtop + mh - self.robot_h) - self.root.winfo_y())
+        ratio = max(0.25, 1.0 - min(1.0, dist / max(1.0, float(mh))))
+        rx_oval = (48.0 * ratio + 12.0) * self.scale
+        ry_oval = (6.0 * ratio + 1.8) * self.scale
+        fill_col = "#09090f" if ratio > 0.65 else ("#11111b" if ratio > 0.4 else "#181825")
+
+        c = self.shadow_canvas
+        c.delete("all")
+        c.create_oval(80 - rx_oval, 9 - ry_oval, 80 + rx_oval, 9 + ry_oval, fill=fill_col, outline="")
+
+    def quick_read_screen(self) -> None:
+        self.wake_up()
+        text = read_screen_text(region_only=False)
+        self.append_chat_message("assistant", text)
+        if not self.is_chat_open and not self.dnd_mode:
+            self.show_speech_bubble(text[:1200])
+        self.update_status("Screen read", "#a6e3a1")
+
+    def _enforce_work_mode_browsers(self) -> None:
+        if self.work_mode_until <= time.time():
+            return
+        for exe in ("chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe"):
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/IM", exe],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2,
+                    check=False,
+                )
+            except Exception:
+                pass
+
+    def open_work_mode_dialog(self) -> None:
+        self.wake_up()
+        if self.work_mode_until > time.time():
+            self.work_mode_until = 0.0
+            if self.work_btn:
+                self.work_btn.config(bg="#313244", fg="#bac2de", text="🎯 Work")
+            self.update_status("Work Mode OFF", "#a6e3a1")
+            return
+
+        _, border_col, _ = self.themes[self.current_theme]
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Work Mode")
+        dlg.attributes("-topmost", True)
+        dlg.configure(bg="#181825")
+        dlg.geometry("290x150")
+        _force_win32_topmost(dlg)
+
+        tk.Label(dlg, text="Work Mode (block browsers)", fg=border_col, bg="#181825", font=("Segoe UI", 10, "bold")).pack(pady=(12, 6))
+        row = tk.Frame(dlg, bg="#181825")
+        row.pack(pady=4)
+        tk.Label(row, text="Minutes:", fg="#cdd6f4", bg="#181825", font=("Segoe UI", 9)).pack(side="left", padx=4)
+        mins_var = tk.StringVar(value="25")
+        entry = tk.Entry(row, textvariable=mins_var, width=8, bg="#313244", fg="#cdd6f4", relief="flat", justify="center")
+        entry.pack(side="left", padx=4)
+        entry.focus_force()
+
+        def start_work() -> None:
+            try:
+                mins = max(0.5, min(480.0, float(mins_var.get().strip())))
+            except ValueError:
+                mins = 25.0
+            self.work_mode_until = time.time() + mins * 60.0
+            if self.work_btn:
+                self.work_btn.config(bg="#f59e0b", fg="#11111b", text="🎯 Stop Work")
+            self.update_status(f"Work {int(mins)}m", "#fbbf24")
+            threading.Thread(target=self._enforce_work_mode_browsers, daemon=True).start()
+            dlg.destroy()
+
+        tk.Button(dlg, text="Start", command=start_work, bg=border_col, fg="#11111b", font=("Segoe UI", 9, "bold"), relief="flat", padx=16, pady=4, cursor="hand2").pack(pady=10)
+
+    def set_eye_target(self, px: int, py: int) -> None:
+        self._eye_target = (px, py)
+        self._eye_target_until = time.time() + 1.2
+
+    def trigger_error_reaction(self) -> None:
+        self.error_flash_timer = 1.2
+        self.scale = 0.80
+        self.snap_shake_timer = max(self.snap_shake_timer, 0.55)
+
+    def pick_and_read_file(self) -> None:
+        self.wake_up()
+        path = filedialog.askopenfilename(
+            title="Select a file to read",
+            filetypes=[
+                ("Text / Code", "*.txt *.md *.py *.gd *.json *.csv *.log"),
+                ("Documents", "*.docx *.pdf"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not path:
+            return
+        content = read_file(path, max_chars=4000)
+        self.append_chat_message("user", f"Read file: {path}")
+        self.append_chat_message("assistant", content)
+        if not self.is_chat_open and not self.dnd_mode:
+            self.show_speech_bubble(content[:1200])
+        self.update_status("File loaded", "#a6e3a1")
+
+    def open_macros_menu(self) -> None:
+        self.wake_up()
+        menu = tk.Menu(self.root, tearoff=0, bg="#1e1e2e", fg="#cdd6f4", activebackground="#38bdf8", activeforeground="#11111b", font=("Segoe UI", 8))
+        for name in self.macros.keys():
+            menu.add_command(label=name, command=lambda n=name: self.run_macro(n))
+        menu.tk_popup(self.root.winfo_x(), self.root.winfo_y())
+
+    def run_macro(self, name: str) -> None:
+        steps = self.macros.get(name, [])
+        if not steps:
+            return
+        self.update_status(f"Macro: {name}", "#38bdf8")
+        def _worker() -> None:
+            for item in steps:
+                if self.stop_requested:
+                    break
+                fn = TOOLS_MAP.get(str(item.get("tool", "")))
+                if fn:
+                    try:
+                        fn(**(item.get("args") or {}))
+                    except Exception as e:
+                        print("Macro error:", e)
+            self.update_status("Macro done", "#a6e3a1")
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def show_grid_overlay(self) -> None:
+        if self.grid_win and self.grid_win.winfo_exists():
+            self.grid_win.destroy()
+        mon = get_monitor_bounds(self.monitor_index)
+        win = tk.Toplevel(self.root)
+        win.attributes("-topmost", True)
+        win.attributes("-alpha", 0.35)
+        win.overrideredirect(True)
+        win.geometry(f"{mon['width']}x{mon['height']}+{mon['left']}+{mon['top']}")
+        _force_win32_topmost(win)
+        c = tk.Canvas(win, width=mon["width"], height=mon["height"], bg="#000000", highlightthickness=0)
+        c.pack(fill="both", expand=True)
+        for i in range(1, 10):
+            gx = int((i / 10) * mon["width"])
+            gy = int((i / 10) * mon["height"])
+            c.create_line(gx, 0, gx, mon["height"], fill="#38bdf8", width=1)
+            c.create_line(0, gy, mon["width"], gy, fill="#38bdf8", width=1)
+            c.create_text(gx + 14, 14, text=str(i * 100), fill="#fde047", font=("Consolas", 8, "bold"))
+            c.create_text(18, gy + 10, text=str(i * 100), fill="#fde047", font=("Consolas", 8, "bold"))
+        self.grid_win = win
+        win.after(1500, lambda: win.destroy() if win.winfo_exists() else None)
+
+    def open_settings_window(self) -> None:
+        self.wake_up()
+        if self.settings_win and self.settings_win.winfo_exists():
+            self.settings_win.lift()
+            _force_win32_topmost(self.settings_win)
+            return
+
+        _, border_col, _ = self.themes[self.current_theme]
+        win = tk.Toplevel(self.root)
+        win.title("Hobby Settings")
+        win.attributes("-topmost", True)
+        win.configure(bg="#181825")
+        win.geometry("540x650")
+        _force_win32_topmost(win)
+        self.settings_win = win
+
+        pad = {"padx": 12, "pady": 6}
+        tk.Label(win, text="Hobby Settings", fg=border_col, bg="#181825", font=("Segoe UI", 12, "bold")).pack(anchor="w", **pad)
+
+        color_frame = tk.LabelFrame(win, text=" Robot Color ", fg="#cdd6f4", bg="#181825", font=("Segoe UI", 9, "bold"))
+        color_frame.pack(fill="x", padx=12, pady=4)
+
+        custom_cols = list(self.themes["Custom"])
+        custom_picked = {"value": False}
+        swatch_lbl = tk.Label(color_frame, text="  Custom Swatch  ", bg=custom_cols[1], fg="#11111b", font=("Segoe UI", 8, "bold"))
+        swatch_lbl.pack(side="left", padx=8, pady=6)
+
+        theme_var = tk.StringVar(value=self.current_theme)
+
+        def pick_color() -> None:
+            chosen = colorchooser.askcolor(color=custom_cols[1], title="Pick Robot Accent Color")[1]
+            if chosen:
+                custom_cols[0] = chosen
+                custom_cols[1] = chosen
+                custom_cols[2] = chosen
+                custom_picked["value"] = True
+                theme_var.set("Custom")
+                swatch_lbl.config(bg=chosen)
+
+        def done_color() -> None:
+            custom_picked["value"] = True
+            theme_var.set("Custom")
+            swatch_lbl.config(text="  Custom ✓  ", bg=custom_cols[1])
+
+        tk.Button(color_frame, text="Pick Color", command=pick_color, bg="#313244", fg="#cdd6f4", bd=0, padx=10, pady=3, cursor="hand2").pack(side="left", padx=4)
+        tk.Button(color_frame, text="Done", command=done_color, bg="#a6e3a1", fg="#11111b", bd=0, padx=10, pady=3, font=("Segoe UI", 8, "bold"), cursor="hand2").pack(side="left", padx=4)
+        tk.OptionMenu(color_frame, theme_var, *self.themes.keys()).pack(side="right", padx=8)
+
+        agent_frame = tk.LabelFrame(win, text=" Agent, Display & Vision ", fg="#cdd6f4", bg="#181825", font=("Segoe UI", 9, "bold"))
+        agent_frame.pack(fill="x", padx=12, pady=4)
+
+        tk.Label(agent_frame, text="Sleep (s):", fg="#cdd6f4", bg="#181825", font=("Segoe UI", 8)).grid(row=0, column=0, sticky="w", padx=8, pady=4)
+        sleep_entry = tk.Entry(agent_frame, width=7, bg="#313244", fg="#cdd6f4", relief="flat")
+        sleep_entry.insert(0, str(self.sleep_timeout))
+        sleep_entry.grid(row=0, column=1, padx=4)
+
+        tk.Label(agent_frame, text="Max steps:", fg="#cdd6f4", bg="#181825", font=("Segoe UI", 8)).grid(row=0, column=2, sticky="w", padx=8, pady=4)
+        steps_entry = tk.Entry(agent_frame, width=7, bg="#313244", fg="#cdd6f4", relief="flat")
+        steps_entry.insert(0, str(self.max_steps))
+        steps_entry.grid(row=0, column=3, padx=4)
+
+        tk.Label(agent_frame, text="Monitor:", fg="#cdd6f4", bg="#181825", font=("Segoe UI", 8)).grid(row=1, column=0, sticky="w", padx=8, pady=4)
+        mon_choices = [str(i) for i in range(1, max(2, get_monitor_count() + 1))]
+        mon_var = tk.StringVar(value=str(self.monitor_index if str(self.monitor_index) in mon_choices else mon_choices[0]))
+        tk.OptionMenu(agent_frame, mon_var, *mon_choices).grid(row=1, column=1, padx=4)
+
+        tk.Label(agent_frame, text="Summon key:", fg="#cdd6f4", bg="#181825", font=("Segoe UI", 8)).grid(row=1, column=2, sticky="w", padx=8, pady=4)
+        vk_map = {"Space": 0x20, "H": 0x48, "K": 0x4B, "Enter": 0x0D}
+        cur_vk_name = next((k for k, v in vk_map.items() if v == self.summon_vk), "Space")
+        vk_var = tk.StringVar(value=cur_vk_name)
+        tk.OptionMenu(agent_frame, vk_var, *vk_map.keys()).grid(row=1, column=3, padx=4)
+
+        tk.Label(agent_frame, text="Max chars:", fg="#cdd6f4", bg="#181825", font=("Segoe UI", 8)).grid(row=2, column=0, sticky="w", padx=8, pady=4)
+        max_chars_entry = tk.Entry(agent_frame, width=7, bg="#313244", fg="#cdd6f4", relief="flat")
+        max_chars_entry.insert(0, str(self.max_message_chars))
+        max_chars_entry.grid(row=2, column=1, padx=4)
+
+        warn_long_var = tk.BooleanVar(value=self.warn_long_message)
+        tk.Checkbutton(agent_frame, text="Warn long msg", variable=warn_long_var, bg="#181825", fg="#cdd6f4", selectcolor="#313244", activebackground="#181825", activeforeground="#cdd6f4", font=("Segoe UI", 8)).grid(row=2, column=2, columnspan=2, sticky="w", padx=4)
+
+        crop_var = tk.BooleanVar(value=self.token_saver_crop)
+        tk.Checkbutton(agent_frame, text="Token-saver crop", variable=crop_var, bg="#181825", fg="#cdd6f4", selectcolor="#313244", activebackground="#181825", activeforeground="#cdd6f4", font=("Segoe UI", 8)).grid(row=3, column=0, columnspan=2, sticky="w", padx=8)
+
+        text_mode_var = tk.BooleanVar(value=self.read_screen_as_text)
+        tk.Checkbutton(agent_frame, text="Read screen as text", variable=text_mode_var, bg="#181825", fg="#cdd6f4", selectcolor="#313244", activebackground="#181825", activeforeground="#cdd6f4", font=("Segoe UI", 8)).grid(row=3, column=2, columnspan=2, sticky="w", padx=4)
+
+        win_crop_var = tk.BooleanVar(value=self.active_window_crop)
+        tk.Checkbutton(agent_frame, text="Active window crop", variable=win_crop_var, bg="#181825", fg="#cdd6f4", selectcolor="#313244", activebackground="#181825", activeforeground="#cdd6f4", font=("Segoe UI", 8)).grid(row=4, column=0, columnspan=2, sticky="w", padx=8)
+
+        snap_var = tk.BooleanVar(value=self.edge_snap)
+        tk.Checkbutton(agent_frame, text="Edge snap", variable=snap_var, bg="#181825", fg="#cdd6f4", selectcolor="#313244", activebackground="#181825", activeforeground="#cdd6f4", font=("Segoe UI", 8)).grid(row=4, column=2, columnspan=2, sticky="w", padx=4)
+
+        ctrl_m_var = tk.BooleanVar(value=self.enable_ctrl_m_stop)
+        tk.Checkbutton(agent_frame, text="Ctrl+M stop", variable=ctrl_m_var, bg="#181825", fg="#cdd6f4", selectcolor="#313244", activebackground="#181825", activeforeground="#cdd6f4", font=("Segoe UI", 8)).grid(row=5, column=0, columnspan=2, sticky="w", padx=8)
+
+        mute_timer_var = tk.BooleanVar(value=self.auto_mute_on_timer)
+        tk.Checkbutton(agent_frame, text="Auto-mute timer", variable=mute_timer_var, bg="#181825", fg="#cdd6f4", selectcolor="#313244", activebackground="#181825", activeforeground="#cdd6f4", font=("Segoe UI", 8)).grid(row=5, column=2, columnspan=2, sticky="w", padx=4)
+
+        dry_var = tk.BooleanVar(value=self.dry_run)
+        tk.Checkbutton(agent_frame, text="Dry-Run", variable=dry_var, bg="#181825", fg="#cdd6f4", selectcolor="#313244", activebackground="#181825", activeforeground="#cdd6f4", font=("Segoe UI", 8)).grid(row=6, column=0, columnspan=2, sticky="w", padx=8)
+
+        dnd_var = tk.BooleanVar(value=self.dnd_mode)
+        tk.Checkbutton(agent_frame, text="DND", variable=dnd_var, bg="#181825", fg="#cdd6f4", selectcolor="#313244", activebackground="#181825", activeforeground="#cdd6f4", font=("Segoe UI", 8)).grid(row=6, column=2, columnspan=2, sticky="w", padx=4)
+
+        tk.Label(win, text="Global Stop: Ctrl+Shift+S / Ctrl+M  |  Summon: Ctrl+<Key>", fg="#7f849c", bg="#181825", font=("Consolas", 8)).pack(anchor="w", padx=14)
+
+        keys_frame = tk.LabelFrame(win, text=" API Keys (1 per line — masked) ", fg="#cdd6f4", bg="#181825", font=("Segoe UI", 9, "bold"))
+        keys_frame.pack(fill="both", expand=True, padx=12, pady=4)
+
+        keys_text = tk.Text(keys_frame, height=6, bg="#11111b", fg="#cdd6f4", insertbackground="white", font=("Consolas", 9), relief="flat")
+        keys_text.pack(fill="both", expand=True, padx=6, pady=6)
+
+        masked_lines = ["*" * max(8, min(len(k), 24)) for k in API_KEYS]
+        keys_text.insert("1.0", "\n".join(masked_lines))
+
+        def apply_settings() -> None:
+            global API_KEYS, current_key_index
+            raw_lines = [line.strip() for line in keys_text.get("1.0", "end").splitlines() if line.strip()]
+            new_keys: list[str] = []
+            for idx, line in enumerate(raw_lines):
+                if idx < len(masked_lines) and line == masked_lines[idx]:
+                    new_keys.append(API_KEYS[idx])
+                elif set(line) == {"*"} and idx < len(API_KEYS):
+                    new_keys.append(API_KEYS[idx])
+                else:
+                    new_keys.append(line)
+
+            try:
+                new_sleep = max(3.0, float(sleep_entry.get().strip()))
+            except ValueError:
+                new_sleep = self.sleep_timeout
+            try:
+                new_steps = max(1, min(100, int(steps_entry.get().strip())))
+            except ValueError:
+                new_steps = self.max_steps
+            try:
+                new_mon = max(1, int(mon_var.get().strip()))
+            except ValueError:
+                new_mon = self.monitor_index
+            try:
+                new_max_chars = max(200, min(100000, int(max_chars_entry.get().strip())))
+            except ValueError:
+                new_max_chars = self.max_message_chars
+
+            monitor_changed = (new_mon != self.monitor_index)
+            self.themes["Custom"] = (custom_cols[0], custom_cols[1], custom_cols[2])
+            self.current_theme = "Custom" if custom_picked["value"] else theme_var.get()
+            self.sleep_timeout = new_sleep
+            self.max_steps = new_steps
+            self.monitor_index = new_mon
+            self.max_message_chars = new_max_chars
+            self.warn_long_message = bool(warn_long_var.get())
+            self.token_saver_crop = bool(crop_var.get())
+            self.read_screen_as_text = bool(text_mode_var.get())
+            self.active_window_crop = bool(win_crop_var.get())
+            self.edge_snap = bool(snap_var.get())
+            self.enable_ctrl_m_stop = bool(ctrl_m_var.get())
+            self.auto_mute_on_timer = bool(mute_timer_var.get())
+            self.dry_run = bool(dry_var.get())
+            self.dnd_mode = bool(dnd_var.get())
+            self.summon_vk = vk_map.get(vk_var.get(), 0x20)
+
+            API_KEYS = new_keys
+            current_key_index = 0
+
+            SETTINGS.update({
+                "api_keys": new_keys,
+                "theme_name": self.current_theme,
+                "custom_colors": list(custom_cols),
+                "sleep_timeout": new_sleep,
+                "max_steps": new_steps,
+                "monitor_index": new_mon,
+                "max_message_chars": self.max_message_chars,
+                "warn_long_messages": self.warn_long_message,
+                "token_saver_crop": self.token_saver_crop,
+                "read_screen_as_text": self.read_screen_as_text,
+                "active_window_crop": self.active_window_crop,
+                "edge_snap": self.edge_snap,
+                "enable_ctrl_m_stop": self.enable_ctrl_m_stop,
+                "auto_mute_on_timer": self.auto_mute_on_timer,
+                "dry_run": self.dry_run,
+                "dnd_mode": self.dnd_mode,
+                "summon_vk": self.summon_vk,
+                "auto_evolve_enabled": self.auto_evolve_enabled,
+                "auto_evolve_interval_sec": self.auto_evolve_interval_sec,
+                "auto_evolve_max_per_session": self.auto_evolve_max_per_session,
+                "macros": self.macros,
+            })
+            _save_settings(SETTINGS)
+
+            _, hover_col, _ = self.themes[self.current_theme]
+            self.bar_win.configure(bg=hover_col)
+            self.action_btn.configure(bg=hover_col)
+            self.mon_btn.config(text=f"M{self.monitor_index}")
+            if monitor_changed:
+                self.move_to_monitor(self.monitor_index)
+            if self.is_chat_open:
+                self.render_chat_ui()
+
+            def _reload() -> None:
+                global google_client, google_chat, groq_client, groq_history, active_model_name
+                discover_all_models()
+                if API_KEYS:
+                    init_provider(API_KEYS[0])
+                    self.update_status("Settings applied", "#a6e3a1")
+                else:
+                    with STATE_LOCK:
+                        google_client = None
+                        google_chat = None
+                        groq_client = None
+                        groq_history = []
+                        active_model_name = "No API key"
+                    self.update_status("No API keys", "#f38ba8")
+                self.sync_model_dropdown()
+
+            threading.Thread(target=_reload, daemon=True).start()
+            win.destroy()
+
+        btn_row = tk.Frame(win, bg="#181825")
+        btn_row.pack(fill="x", padx=12, pady=8)
+        tk.Button(btn_row, text="Save & Apply", command=apply_settings, bg=border_col, fg="#11111b", font=("Segoe UI", 9, "bold"), relief="flat", padx=14, pady=4, cursor="hand2").pack(side="right")
+        tk.Button(btn_row, text="Cancel", command=win.destroy, bg="#313244", fg="#cdd6f4", font=("Segoe UI", 9), relief="flat", padx=10, pady=4, cursor="hand2").pack(side="right", padx=6)
+
+    def register_global_hotkey(self) -> None:
+        try:
+            from ctypes import wintypes
+            user32 = ctypes.windll.user32
+            user32.RegisterHotKey(None, 1, 0x0002, self.summon_vk)
+            user32.RegisterHotKey(None, 2, 0x0002 | 0x0004, 0x53)
+            if self.enable_ctrl_m_stop:
+                user32.RegisterHotKey(None, 3, 0x0002, 0x4D)
+            msg = wintypes.MSG()
+            while user32.GetMessageA(ctypes.byref(msg), None, 0, 0) != 0:
+                if msg.message == 0x0312:
+                    if msg.wParam == 1:
+                        self.root.after(0, self.summon_robot)
+                    elif msg.wParam in (2, 3):
+                        self.root.after(0, self.emergency_stop)
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageA(ctypes.byref(msg))
+        except Exception:
+            pass
+
+    def summon_robot(self) -> None:
+        self.wake_up()
+        if not self.is_expanded:
+            self.toggle_bar()
+        else:
+            self.entry.focus_force()
+
+    def sync_attached_windows(self) -> None:
+        mon = get_monitor_bounds(self.monitor_index)
+        mleft, mtop, mw, mh = mon["left"], mon["top"], mon["width"], mon["height"]
+        mright, mbottom = mleft + mw, mtop + mh
+
+        rx, ry = self.root.winfo_x(), self.root.winfo_y()
+        if self.is_expanded:
+            bx = rx - self.bar_w - 8
+            if bx < mleft + 10:
+                bx = rx + self.robot_w + 8
+            bx = max(mleft + 10, min(mright - self.bar_w - 10, bx))
+            by = max(mtop + 10, min(mbottom - self.bar_h - 10, ry + (self.robot_h - self.bar_h) // 2))
+            self.bar_win.geometry(f"{self.bar_w}x{self.bar_h}+{bx}+{by}")
+            _force_win32_topmost(self.bar_win)
+        else:
+            by = ry
+
+        top_anchor = by if self.is_expanded else ry
+        bottom_anchor = (by + self.bar_h) if self.is_expanded else (ry + self.robot_h)
+
+        if self.chat_win and self.chat_win.winfo_exists():
+            cw, ch = 660, 340
+            cx = max(mleft + 10, min(mright - cw - 10, rx + self.robot_w - cw))
+            cy = top_anchor - ch - 8
+            if cy < mtop + 10:
+                cy = min(mbottom - ch - 10, bottom_anchor + 8)
+            self.chat_win.geometry(f"{cw}x{ch}+{cx}+{cy}")
+            _force_win32_topmost(self.chat_win)
+
+        if self.speech_bubble and self.speech_bubble.winfo_exists():
+            self.speech_bubble.update_idletasks()
+            bw = self.speech_bubble.winfo_reqwidth()
+            bh = self.speech_bubble.winfo_reqheight()
+            sx = max(mleft + 10, min(mright - bw - 10, rx + self.robot_w - bw))
+            sy = top_anchor - bh - 8
+            if sy < mtop + 10:
+                sy = min(mbottom - bh - 10, bottom_anchor + 8)
+            self.speech_bubble.geometry(f"{bw}x{bh}+{sx}+{sy}")
+            _force_win32_topmost(self.speech_bubble)
+
+    def quit_app(self) -> None:
+        self.stop_requested = True
+        MCP_MANAGER.stop_all()
+        if self._anim_after_id:
+            try:
+                self.root.after_cancel(self._anim_after_id)
+            except Exception:
+                pass
+        self.close_speech_bubble()
+        if self.shadow_win and self.shadow_win.winfo_exists():
+            self.shadow_win.destroy()
+        if self.grid_win and self.grid_win.winfo_exists():
+            self.grid_win.destroy()
+        if self.settings_win and self.settings_win.winfo_exists():
+            self.settings_win.destroy()
+        if self.mcp_win and self.mcp_win.winfo_exists():
+            self.mcp_win.destroy()
+        if self.chat_win and self.chat_win.winfo_exists():
+            self.chat_win.destroy()
+        self.root.destroy()
+
+    def get_short_model_label(self) -> str:
+        if not API_KEYS:
+            return "No Key ▾"
+        key = API_KEYS[min(current_key_index, len(API_KEYS) - 1)]
+        prefix = "Groq" if key.startswith("gsk_") else "Google"
+        short_name = active_model_name.split("/")[-1]
+        return f"{prefix}: {short_name} ▾"
+
+    def sync_model_dropdown(self) -> None:
+        root = getattr(self, "root", None)
+        btn = getattr(self, "model_btn", None)
+        if root is not None and btn is not None and root.winfo_exists():
+            root.after(0, lambda: btn.config(text=self.get_short_model_label()))
+
+    def open_model_menu(self) -> None:
+        self.wake_up()
+        menu = tk.Menu(self.root, tearoff=0, bg="#1e1e2e", fg="#cdd6f4", activebackground="#38bdf8", activeforeground="#11111b", font=("Segoe UI", 8))
+        with STATE_LOCK:
+            labels = list(MODEL_REGISTRY.keys())
+        for label in labels:
+            menu.add_command(label=label, command=lambda lbl=label: self.on_model_selected(lbl))
+        bx = self.model_btn.winfo_rootx()
+        by = self.model_btn.winfo_rooty() + self.model_btn.winfo_height()
+        menu.tk_popup(bx, by)
+
+    def on_model_selected(self, chosen: str) -> None:
+        self.wake_up()
+        select_manual_model(chosen)
+        self.sync_model_dropdown()
+        self.rotation_angle = 360.0
+        self.scale = 1.18
+        self.update_status("Model switched", "#38bdf8")
+
+    def on_refresh_models(self) -> None:
+        self.wake_up()
+        self.update_status("Refreshing...", "#fbbf24")
+        def worker() -> None:
+            discover_all_models()
+            self.sync_model_dropdown()
+            self.update_status("Models updated" if API_KEYS else "No API keys", "#a6e3a1" if API_KEYS else "#f38ba8")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def schedule_reminder(self, seconds: int, label: str) -> None:
+        def _trigger() -> None:
+            self.wake_up()
+            self.scale = 1.32
+            self.rotation_angle = 360.0
+            self.update_status("Timer done!", "#fbbf24")
+            self.append_chat_message("assistant", f"⏰ {label}")
+            if not self.is_chat_open and not self.dnd_mode:
+                self.show_speech_bubble(f"⏰ {label}")
+        self.root.after(seconds * 1000, _trigger)
+
+    def run_quick_command(self, cmd_text: str) -> None:
+        if self.is_running:
+            return
+        self.entry.delete(0, tk.END)
+        self.entry.insert(0, cmd_text)
+        self.on_send()
+
+    def toggle_pause(self) -> None:
+        if not self.is_running:
+            return
+        self.is_paused = not self.is_paused
+        if self.is_paused:
+            self.pause_btn.config(text="Resume", bg="#a6e3a1", fg="#11111b")
+            self.update_status("Paused", "#f9e2af")
+        else:
+            self.pause_btn.config(text="Pause", bg="#313244", fg="#f9e2af")
+            self.update_status("Resumed", "#fbbf24")
+
+    def get_active_thread(self) -> dict[str, Any]:
+        tid = self.thread_store["active_id"]
+        if tid not in self.thread_store["threads"]:
+            tid = next(iter(self.thread_store["threads"]))
+            self.thread_store["active_id"] = tid
+        return self.thread_store["threads"][tid]
+
+    def create_new_thread(self) -> None:
+        self.wake_up()
+        reset_memory()
+        new_id = f"{int(time.time() * 1000)}"
+        self.thread_store["threads"][new_id] = {"title": "New Chat", "messages": []}
+        self.thread_store["active_id"] = new_id
+        _save_threads(self.thread_store)
+        self.update_status("New chat", "#38bdf8")
+        if self.is_chat_open:
+            self.render_chat_ui()
+        if self.is_expanded:
+            self.entry.focus_force()
+
+    def export_active_thread(self) -> None:
+        thread = self.get_active_thread()
+        out_path = os.path.join(os.path.expanduser("~"), "Desktop", f"hobby_chat_{int(time.time())}.txt")
+        lines = [f"# {thread.get('title', 'Chat')}\n"]
+        for m in thread.get("messages", []):
+            lines.append(f"[{m.get('time', '')}] {m.get('role', '').upper()}: {m.get('text', '')}\n")
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.writelines(lines)
+        self.update_status("Exported to Desktop", "#a6e3a1")
+
+    def switch_thread(self, tid: str) -> None:
+        if tid not in self.thread_store["threads"]:
+            return
+        self.thread_store["active_id"] = tid
+        _save_threads(self.thread_store)
+        reset_memory()
+        msgs = self.get_active_thread()["messages"][-12:]
+        if API_KEYS and API_KEYS[min(current_key_index, len(API_KEYS) - 1)].startswith("gsk_"):
+            with STATE_LOCK:
+                for m in msgs:
+                    groq_history.append({"role": m["role"], "content": m["text"]})
+        if self.is_chat_open:
+            self.render_chat_ui()
+        if self.is_expanded:
+            self.entry.focus_force()
+
+    def delete_thread(self, tid: str) -> None:
+        threads = self.thread_store["threads"]
+        if tid in threads:
+            del threads[tid]
+        if not threads:
+            self.create_new_thread()
+            return
+        if self.thread_store["active_id"] == tid:
+            self.thread_store["active_id"] = list(threads.keys())[-1]
+            reset_memory()
+        _save_threads(self.thread_store)
+        if self.is_chat_open:
+            self.render_chat_ui()
+
+    def append_chat_message(self, role: str, text: str) -> None:
+        thread = self.get_active_thread()
+        if role == "user" and not thread["messages"]:
+            clean_title = text.strip().replace("\n", " ")[:22]
+            thread["title"] = clean_title + ("..." if len(text) > 22 else "")
+        thread["messages"].append({
+            "role": role,
+            "text": text,
+            "time": time.strftime("%H:%M"),
+            "date": time.strftime("%Y-%m-%d"),
+        })
+        thread["messages"] = thread["messages"][-60:]
+        _save_threads(self.thread_store)
+        if self.is_chat_open:
+            self.render_chat_ui()
+
+    def toggle_chat_window(self) -> None:
+        self.wake_up()
+        self.is_chat_open = not self.is_chat_open
+        if self.is_chat_open:
+            self.close_speech_bubble()
+            self.open_chat_window()
+        else:
+            self.sleeping_on_chat = False
+            if self.chat_win and self.chat_win.winfo_exists():
+                self.chat_win.destroy()
+            self.chat_win = None
+        if self.is_expanded:
+            self.entry.focus_force()
+
+    def open_chat_window(self) -> None:
+        if self.chat_win and self.chat_win.winfo_exists():
+            self.chat_win.destroy()
+
+        _, border_col, _ = self.themes[self.current_theme]
+        win = tk.Toplevel(self.root)
+        win.attributes("-topmost", True)
+        win.overrideredirect(True)
+        win.configure(bg=border_col)
+
+        container = tk.Frame(win, bg="#181825")
+        container.pack(fill="both", expand=True, padx=1, pady=1)
+
+        header = tk.Frame(container, bg="#11111b", pady=5, padx=8)
+        header.pack(fill="x")
+        tk.Label(header, text="💬 Hobby Discussions", fg=border_col, bg="#11111b", font=("Segoe UI", 9, "bold")).pack(side="left")
+
+        close_lbl = tk.Label(header, text="✕", fg="#f38ba8", bg="#11111b", font=("Segoe UI", 9, "bold"), cursor="hand2")
+        close_lbl.pack(side="right")
+        close_lbl.bind("<Button-1>", lambda e: self.toggle_chat_window())
+
+        exp_lbl = tk.Label(header, text="Export", fg="#a6e3a1", bg="#11111b", font=("Segoe UI", 8, "bold"), cursor="hand2")
+        exp_lbl.pack(side="right", padx=(0, 10))
+        exp_lbl.bind("<Button-1>", lambda e: self.export_active_thread())
+
+        self.chat_date_var = tk.StringVar()
+        self.chat_date_var.trace_add("write", lambda *_: self.render_chat_ui())
+        date_entry = tk.Entry(header, textvariable=self.chat_date_var, width=10, bg="#313244", fg="#cdd6f4", font=("Segoe UI", 8), relief="flat")
+        date_entry.pack(side="right", padx=(0, 6), ipady=1)
+
+        self.chat_role_var = tk.StringVar(value="all")
+        self.chat_role_var.trace_add("write", lambda *_: self.render_chat_ui())
+        tk.OptionMenu(header, self.chat_role_var, "all", "user", "assistant").pack(side="right", padx=(0, 6))
+
+        self.chat_search_var = tk.StringVar()
+        self.chat_search_var.trace_add("write", lambda *_: self.render_chat_ui())
+        search_entry = tk.Entry(header, textvariable=self.chat_search_var, width=16, bg="#313244", fg="#cdd6f4", font=("Segoe UI", 8), relief="flat")
+        search_entry.pack(side="right", padx=(0, 8), ipady=1)
+
+        main_split = tk.Frame(container, bg="#181825")
+        main_split.pack(fill="both", expand=True)
+
+        sidebar = tk.Frame(main_split, bg="#11111b", width=155)
+        sidebar.pack(side="left", fill="y")
+        sidebar.pack_propagate(False)
+
+        tk.Button(sidebar, text="+ New Chat", command=self.create_new_thread, bg=border_col, fg="#11111b", font=("Segoe UI", 8, "bold"), relief="flat", pady=4, cursor="hand2").pack(fill="x", padx=6, pady=6)
+
+        self.threads_list_frame = tk.Frame(sidebar, bg="#11111b")
+        self.threads_list_frame.pack(fill="both", expand=True, padx=4)
+
+        right_area = tk.Frame(main_split, bg="#181825")
+        right_area.pack(side="left", fill="both", expand=True, padx=4, pady=4)
+
+        self.chat_canvas = tk.Canvas(right_area, width=485, height=295, bg="#181825", highlightthickness=0)
+        scrollbar = tk.Scrollbar(right_area, orient="vertical", command=self.chat_canvas.yview, width=10)
+        self.chat_inner = tk.Frame(self.chat_canvas, bg="#181825")
+
+        self.chat_inner.bind("<Configure>", lambda e: self.chat_canvas.configure(scrollregion=self.chat_canvas.bbox("all")))
+        self.chat_canvas.create_window((0, 0), window=self.chat_inner, anchor="nw", width=480)
+        self.chat_canvas.configure(yscrollcommand=scrollbar.set)
+        self.chat_canvas.bind("<MouseWheel>", lambda event: self.chat_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units"))
+
+        self.chat_canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+        self.chat_win = win
+        self.render_chat_ui()
+        self.chat_win.update_idletasks()
+        self.sync_attached_windows()
+
+    def render_chat_ui(self) -> None:
+        if not (self.chat_win and self.chat_win.winfo_exists()):
+            return
+        for w in self.threads_list_frame.winfo_children():
+            w.destroy()
+
+        _, accent_col, _ = self.themes[self.current_theme]
+        active_id = self.thread_store["active_id"]
+
+        for tid in reversed(list(self.thread_store["threads"].keys())):
+            tdata = self.thread_store["threads"][tid]
+            is_active = (tid == active_id)
+            row_bg = "#313244" if is_active else "#181825"
+            item_row = tk.Frame(self.threads_list_frame, bg=row_bg)
+            item_row.pack(fill="x", pady=2)
+
+            lbl = tk.Label(item_row, text=tdata.get("title", "Chat"), fg=accent_col if is_active else "#cdd6f4", bg=row_bg, font=("Segoe UI", 8, "bold" if is_active else "normal"), anchor="w", padx=6, pady=4, cursor="hand2")
+            lbl.pack(side="left", fill="x", expand=True)
+            lbl.bind("<Button-1>", lambda e, t=tid: self.switch_thread(t))
+
+            del_lbl = tk.Label(item_row, text="×", fg="#7f849c", bg=row_bg, font=("Segoe UI", 8, "bold"), padx=4, cursor="hand2")
+            del_lbl.pack(side="right")
+            del_lbl.bind("<Button-1>", lambda e, t=tid: self.delete_thread(t))
+
+        for w in self.chat_inner.winfo_children():
+            w.destroy()
+
+        query = (self.chat_search_var.get() if self.chat_search_var else "").strip().lower()
+        role_filter = (self.chat_role_var.get() if self.chat_role_var else "all").strip().lower()
+        date_filter = (self.chat_date_var.get() if self.chat_date_var else "").strip()
+
+        messages = self.get_active_thread()["messages"]
+        if role_filter in ("user", "assistant"):
+            messages = [m for m in messages if m.get("role") == role_filter]
+        if date_filter:
+            messages = [m for m in messages if date_filter in str(m.get("date", ""))]
+        if query:
+            messages = [m for m in messages if query in m.get("text", "").lower()]
+
+        if not messages:
+            tk.Label(self.chat_inner, text="No matching messages.", fg="#7f849c", bg="#181825", font=("Segoe UI", 9), justify="center").pack(pady=90)
+        else:
+            for item in messages:
+                is_user = item["role"] == "user"
+                row = tk.Frame(self.chat_inner, bg="#181825", pady=4)
+                row.pack(fill="x", padx=4)
+                bubble_bg = "#313244" if is_user else "#11111b"
+                fg_col = accent_col if is_user else "#cdd6f4"
+                card = tk.Frame(row, bg=bubble_bg, padx=8, pady=6)
+                card.pack(anchor="e" if is_user else "w", fill="x" if not is_user else None)
+                top = tk.Frame(card, bg=bubble_bg)
+                top.pack(fill="x")
+                dt = f"{item.get('date', '')} {item.get('time', '')}".strip()
+                sender = f"You • {dt}" if is_user else f"Hobby • {dt}"
+                tk.Label(top, text=sender, fg="#7f849c", bg=bubble_bg, font=("Segoe UI", 7, "bold")).pack(side="left")
+                if not is_user:
+                    cp = tk.Label(top, text="Copy", fg="#89b4fa", bg=bubble_bg, font=("Segoe UI", 7, "bold"), cursor="hand2")
+                    cp.pack(side="right", padx=(8, 0))
+                    cp.bind("<Button-1>", lambda e, t=item["text"], l=cp: (_clipboard_set(t), l.config(text="Copied!", fg="#a6e3a1")))
+                tk.Label(card, text=item["text"], fg=fg_col, bg=bubble_bg, font=("Segoe UI", 8), justify="left", wraplength=440).pack(anchor="w", pady=(2, 0))
+
+        self.chat_canvas.update_idletasks()
+        self.chat_canvas.yview_moveto(1.0)
+
+    def show_speech_bubble(self, message: str) -> None:
+        self.close_speech_bubble()
+        _, border_col, _ = self.themes[self.current_theme]
+        bubble = tk.Toplevel(self.root)
+        bubble.attributes("-topmost", True)
+        bubble.overrideredirect(True)
+        bubble.configure(bg=border_col)
+
+        inner = tk.Frame(bubble, bg="#181825", padx=10, pady=8)
+        inner.pack(padx=1, pady=1)
+
+        header = tk.Frame(inner, bg="#181825")
+        header.pack(fill="x", pady=(0, 4))
+        tk.Label(header, text="Hobby", fg=border_col, bg="#181825", font=("Segoe UI", 8, "bold")).pack(side="left")
+        close_lbl = tk.Label(header, text="✕", fg="#f38ba8", bg="#181825", font=("Segoe UI", 8, "bold"), cursor="hand2")
+        close_lbl.pack(side="right")
+        close_lbl.bind("<Button-1>", lambda e: self.close_speech_bubble())
+
+        text_frame = tk.Frame(inner, bg="#11111b")
+        text_frame.pack(fill="both", expand=True)
+
+        lines = message.splitlines() or [message]
+        est_lines = min(14, max(2, sum(max(1, len(line) // 46 + 1) for line in lines)))
+        scrollbar = tk.Scrollbar(text_frame, orient="vertical", bg="#313244", troughcolor="#11111b", bd=0, width=10)
+        txt_box = tk.Text(text_frame, width=46, height=est_lines, bg="#11111b", fg="#cdd6f4", font=("Segoe UI", 9), relief="flat", wrap="word", padx=6, pady=4, bd=0, yscrollcommand=scrollbar.set)
+        scrollbar.config(command=txt_box.yview)
+        txt_box.insert("1.0", message)
+        txt_box.config(state="disabled")
+        txt_box.pack(side="left", fill="both", expand=True)
+        if est_lines >= 14:
+            scrollbar.pack(side="right", fill="y")
+
+        footer = tk.Frame(inner, bg="#181825")
+        footer.pack(fill="x", pady=(6, 0))
+
+        def copy_msg() -> None:
+            _clipboard_set(message)
+            copy_btn.config(text="Copied!", bg="#a6e3a1", fg="#11111b")
+            bubble.after(1500, lambda: copy_btn.config(text="Copy", bg="#313244", fg="#cdd6f4") if copy_btn.winfo_exists() else None)
+
+        copy_btn = tk.Button(footer, text="Copy", command=copy_msg, bg="#313244", fg="#cdd6f4", bd=0, padx=10, pady=2, font=("Segoe UI", 8, "bold"), cursor="hand2")
+        copy_btn.pack(side="right")
+
+        self.speech_bubble = bubble
+        self.sync_attached_windows()
+        if self.is_expanded:
+            self.root.after(50, self.entry.focus_force)
+
+    def close_speech_bubble(self) -> None:
+        if self.speech_bubble and self.speech_bubble.winfo_exists():
+            self.speech_bubble.destroy()
+        self.speech_bubble = None
+
+    def emergency_stop(self) -> None:
+        if self.is_running:
+            self.stop_requested = True
+            self.is_paused = False
+            self.update_status("Stopping...", "#f38ba8")
+
+    def wake_up(self) -> None:
+        self.last_interaction = time.time()
+        self._next_yawn_at = time.time() + 35.0
+        if self.is_sleeping or self.sleeping_on_chat or self.sleeping_on_bar:
+            self.is_sleeping = False
+            self.sleeping_on_chat = False
+            self.sleeping_on_bar = False
+            self.bar_sleep_progress = 0.0
+            self.yawn_timer = 0.85
+            self.scale = 1.2
+
+    def on_enter(self, event: Any) -> None:
+        self.wake_up()
+        self.is_hovered = True
+        self.target_scale = 1.10
+
+    def on_leave(self, event: Any) -> None:
+        self.is_hovered = False
+        self.target_scale = 1.0
+
+    def on_press(self, event: Any) -> None:
+        self.wake_up()
+        self.start_x = event.x
+        self.start_y = event.y
+        self.last_drag_x = event.x
+        self.last_drag_y = event.y
+        self.dragged = False
+        self.scale = 0.90
+
+    def on_drag(self, event: Any) -> None:
+        self.wake_up()
+        dx = event.x - self.start_x
+        dy = event.y - self.start_y
+        if abs(dx) > 4 or abs(dy) > 4:
+            self.dragged = True
+            mon = get_monitor_bounds(self.monitor_index)
+            mleft, mtop, mw, mh = mon["left"], mon["top"], mon["width"], mon["height"]
+            new_x = self.root.winfo_x() + dx
+            new_y = self.root.winfo_y() + dy
+
+            snap_margin = 16 if self.edge_snap else 0
+            hit_wall = False
+            hit_side = ""
+            if new_x <= mleft + snap_margin:
+                new_x = mleft
+                hit_wall = True
+                hit_side = "left"
+            elif new_x >= mleft + mw - self.robot_w - snap_margin:
+                new_x = mleft + mw - self.robot_w
+                hit_wall = True
+                hit_side = "right"
+
+            if new_y <= mtop + 6 + snap_margin:
+                new_y = mtop + 6
+                hit_wall = True
+                hit_side = "top"
+                self.is_hanging = True
+            elif new_y >= mtop + mh - self.robot_h - snap_margin:
+                new_y = mtop + mh - self.robot_h
+                hit_wall = True
+                hit_side = "bottom"
+                self.is_hanging = False
+            else:
+                self.is_hanging = False
+
+            self.root.geometry(f"+{new_x}+{new_y}")
+            self.sync_attached_windows()
+            self.sync_floor_shadow()
+
+            speed = math.hypot(event.x - self.last_drag_x, event.y - self.last_drag_y)
+            if hit_wall and speed > 8 and (time.time() - self.last_wall_hit) > 0.25:
+                self.last_wall_hit = time.time()
+                self.spawn_impact_stars(hit_side, speed)
+                self.scale = 0.84
+                if speed > 16:
+                    self.dizzy_timer = max(self.dizzy_timer, 2.2)
+
+            if speed > 16:
+                self.shake_energy += speed
+                if self.shake_energy > 380 and self.dizzy_timer <= 0:
+                    self.dizzy_timer = 2.8
+                    self.shake_energy = 0.0
+        self.last_drag_x = event.x
+        self.last_drag_y = event.y
+
+    def spawn_impact_stars(self, side: str, speed: float) -> None:
+        cx, cy = 76, 62
+        count = min(10, max(5, int(speed // 4)))
+        for i in range(count):
+            ang = math.radians((i * (360 / count)) + (time.time() * 100 % 30))
+            if side == "left":
+                ox, oy = cx - 32, cy
+                vx, vy = abs(math.cos(ang)) * 3.8 + 1.2, math.sin(ang) * 3.2 - 1.2
+            elif side == "right":
+                ox, oy = cx + 32, cy
+                vx, vy = -abs(math.cos(ang)) * 3.8 - 1.2, math.sin(ang) * 3.2 - 1.2
+            elif side == "top":
+                ox, oy = cx, cy - 30
+                vx, vy = math.cos(ang) * 3.4, abs(math.sin(ang)) * 3.2 + 0.8
+            else:
+                ox, oy = cx, cy + 30
+                vx, vy = math.cos(ang) * 3.4, -abs(math.sin(ang)) * 3.5 - 1.5
+            self.impact_stars.append({
+                "x": ox, "y": oy, "vx": vx, "vy": vy,
+                "life": 1.0, "size": 9 + (i % 3) * 3,
+                "color": "#fde047" if i % 2 == 0 else "#ffffff",
+            })
+
+    def on_release(self, event: Any) -> None:
+        self.target_scale = 1.10 if self.is_hovered else 1.0
+        if not self.dragged:
+            self.toggle_bar()
+
+    def on_right_click(self, event: Any) -> None:
+        self.wake_up()
+        self.on_reset_memory()
+
+    def on_reset_memory(self) -> None:
+        reset_memory()
+        self.get_active_thread()["messages"].clear()
+        self.get_active_thread()["title"] = "New Chat"
+        _save_threads(self.thread_store)
+        if self.is_chat_open:
+            self.render_chat_ui()
+        self.rotation_angle = -360.0
+        self.update_status("Memory cleared", "#89b4fa")
+
+    def history_up(self, event: Any) -> None:
+        if self.cmd_history and self.history_idx < len(self.cmd_history) - 1:
+            self.history_idx += 1
+            self.entry.delete(0, tk.END)
+            self.entry.insert(0, self.cmd_history[-(self.history_idx + 1)])
+
+    def history_down(self, event: Any) -> None:
+        if self.history_idx > 0:
+            self.history_idx -= 1
+            self.entry.delete(0, tk.END)
+            self.entry.insert(0, self.cmd_history[-(self.history_idx + 1)])
+        elif self.history_idx == 0:
+            self.history_idx = -1
+            self.entry.delete(0, tk.END)
+
+    def toggle_bar(self) -> None:
+        self.is_expanded = not self.is_expanded
+        self.scale = 1.22
+        self.rotation_angle = 360.0 if self.is_expanded else -360.0
+        if self.is_expanded:
+            self.sync_attached_windows()
+            self.bar_win.deiconify()
+            _force_win32_topmost(self.bar_win)
+            self.entry.focus_force()
+        else:
+            self.sleeping_on_bar = False
+            self.bar_sleep_progress = 0.0
+            self.bar_win.withdraw()
+            self.sync_attached_windows()
+        self.sync_floor_shadow()
+
+    def _spawn_zzz(self, cx: float, cy: float) -> None:
+        self.zzz_particles.append({
+            "x": cx + 22, "y": cy - 18, "vx": 0.45, "vy": -0.75,
+            "life": 1.0, "char": "Z" if len(self.zzz_particles) % 2 == 0 else "z",
+            "size": 10 if len(self.zzz_particles) % 2 == 0 else 8,
+        })
+
+    def animate_loop(self) -> None:
+        if self.stop_requested and not self.root.winfo_exists():
+            return
+        self.anim_tick += 0.16
+        self.scale += (self.target_scale - self.scale) * 0.22
+        self.shake_energy = max(0.0, self.shake_energy - 8.0)
+
+        self._topmost_tick += 0.016
+        if self._topmost_tick >= 0.15:
+            self._topmost_tick = 0.0
+            self._enforce_all_topmost()
+
+        self._auto_evolve_check_tick += 0.016
+        if self._auto_evolve_check_tick >= 5.0:
+            self._auto_evolve_check_tick = 0.0
+            self._maybe_run_auto_evolve()
+
+        idle_time = time.time() - self.last_interaction
+        if not self.is_running and self.dizzy_timer <= 0:
+            if not self.is_sleeping and (self.sleep_timeout - 1.4) < idle_time < self.sleep_timeout and not self.is_expanded:
+                if self.yawn_timer <= 0:
+                    self.yawn_timer = 1.0
+            elif not self.is_sleeping and time.time() >= self._next_yawn_at and self.yawn_timer <= 0:
+                self.yawn_timer = 0.9
+                self._next_yawn_at = time.time() + 35.0
+            elif idle_time >= self.sleep_timeout:
+                self.is_sleeping = True
+                if self.is_chat_open and self.chat_win and self.chat_win.winfo_exists():
+                    self.sleeping_on_chat = True
+                if self.is_expanded:
+                    self.sleeping_on_bar = True
+
+        if not self.is_expanded:
+            self.sleeping_on_bar = False
+
+        bar_tilting_only = (
+            self.sleeping_on_bar
+            and not self.is_running
+            and self.bar_sleep_progress < 0.65
+        )
+        sleeping_now = (
+            (self.is_sleeping or self.sleeping_on_chat or (self.sleeping_on_bar and self.bar_sleep_progress >= 0.65))
+            and not bar_tilting_only
+        )
+
+        mon = get_monitor_bounds(self.monitor_index)
+        self.is_hanging = self.root.winfo_y() <= mon["top"] + 8
+        near_floor = (self.root.winfo_y() + self.robot_h) >= (mon["top"] + mon["height"] - 18)
+        self.is_grounded = (not self.is_hanging) and near_floor
+
+        if self.is_hanging:
+            self.hang_swing = math.sin(self.anim_tick * 0.45) * 6.0
+            self.hover_offset += (14.0 - self.hover_offset) * 0.2
+        elif self.is_grounded:
+            self.hover_offset += (0.0 - self.hover_offset) * 0.25
+        else:
+            target_hover = -7.0 + math.sin(self.anim_tick * 0.85) * 4.5
+            self.hover_offset += (target_hover - self.hover_offset) * 0.18
+
+        self.sync_floor_shadow()
+
+        if self.wave_timer > 0:
+            self.wave_timer = max(0.0, self.wave_timer - 0.016)
+        if self.error_flash_timer > 0:
+            self.error_flash_timer = max(0.0, self.error_flash_timer - 0.016)
+        if self.yawn_timer > 0:
+            self.yawn_timer = max(0.0, self.yawn_timer - 0.032)
+
+        if self.work_mode_until > 0:
+            rem = self.work_mode_until - time.time()
+            if rem <= 0:
+                self.work_mode_until = 0.0
+                if self.work_btn:
+                    self.work_btn.config(bg="#313244", fg="#bac2de", text="🎯 Work")
+                self.update_status("Work done!", "#a6e3a1")
+                self.append_chat_message("assistant", "Work Mode ended — browsers unlocked.")
+                if not self.is_chat_open and not self.dnd_mode:
+                    self.show_speech_bubble("Work Mode ended!")
+            else:
+                self._work_status_tick += 0.016
+                self._work_enforce_tick += 0.016
+                if self._work_status_tick >= 1.0 and not self.is_running:
+                    self._work_status_tick = 0.0
+                    mins_left = math.ceil(rem / 60.0)
+                    self.status_label.config(text=f"Work {mins_left}m", fg="#fbbf24")
+                if self._work_enforce_tick >= 3.0:
+                    self._work_enforce_tick = 0.0
+                    threading.Thread(target=self._enforce_work_mode_browsers, daemon=True).start()
+
+        if self.dizzy_timer > 0:
+            self.dizzy_timer = max(0.0, self.dizzy_timer - 0.016)
+            self.head_turn_3d = math.sin(self.anim_tick * 1.8) * 0.55
+            self.head_pitch_3d = math.cos(self.anim_tick * 2.4) * 0.65
+            if self.dizzy_timer == 0.0:
+                self.snap_shake_timer = 0.85
+        elif self.snap_shake_timer > 0:
+            self.snap_shake_timer = max(0.0, self.snap_shake_timer - 0.016)
+            decay = self.snap_shake_timer / 0.85
+            self.head_turn_3d = math.sin(self.anim_tick * 6.5) * 1.15 * decay
+            self.head_pitch_3d = math.sin(self.anim_tick * 9.0) * 0.45 * decay
+            self.rotation_angle = math.sin(self.anim_tick * 6.5) * 18.0 * decay
+        elif self.sleeping_on_bar and not self.is_running:
+            self.bar_sleep_progress = min(1.0, self.bar_sleep_progress + 0.025)
+            tilt_factor = min(1.0, self.bar_sleep_progress / 0.65)
+            self.head_turn_3d += (0.85 * tilt_factor - self.head_turn_3d) * 0.18
+            self.head_pitch_3d += (0.28 * tilt_factor - self.head_pitch_3d) * 0.18
+            self.rotation_angle += (-22.0 * tilt_factor - self.rotation_angle) * 0.18
+            if self.bar_sleep_progress >= 0.65:
+                self.is_sleeping = True
+        else:
+            self.bar_sleep_progress = max(0.0, self.bar_sleep_progress - 0.06)
+            self.head_turn_3d *= 0.80
+            self.head_pitch_3d *= 0.80
+            self.rotation_angle = self.rotation_angle * 0.84 if abs(self.rotation_angle) > 0.5 else 0.0
+
+        if sleeping_now:
+            self._zzz_spawn_accum += 0.016
+            if self._zzz_spawn_accum >= 0.85:
+                self._zzz_spawn_accum = 0.0
+                self._spawn_zzz(76, 62)
+
+        alive_zzz = []
+        for zp in self.zzz_particles:
+            zp["x"] += zp["vx"] + math.sin(self.anim_tick * 0.35 + zp["life"] * 5) * 0.25
+            zp["y"] += zp["vy"]
+            zp["life"] -= 0.012
+            if zp["life"] > 0:
+                alive_zzz.append(zp)
+        self.zzz_particles = alive_zzz
+
+        alive_stars = []
+        for st in self.impact_stars:
+            st["x"] += st["vx"]
+            st["y"] += st["vy"]
+            st["vy"] += 0.14
+            st["vx"] *= 0.96
+            st["life"] -= 0.035
+            if st["life"] > 0:
+                alive_stars.append(st)
+        self.impact_stars = alive_stars
+
+        if int(self.anim_tick * 10) % 5 == 0:
+            caret = _get_active_text_caret()
+            if caret != self.cached_caret_pos:
+                self.cached_caret_pos = caret
+                if caret is not None:
+                    self.last_typing_time = time.time()
+                    self.wake_up()
+
+        self.draw_robot(sleeping_now=sleeping_now)
+        self._anim_after_id = self.root.after(16, self.animate_loop)
+
+    def draw_robot(self, sleeping_now: Optional[bool] = None) -> None:
+        self.canvas.delete("all")
+        cx, cy = 76, 64
+        if sleeping_now is None:
+            sleeping_now = self.is_sleeping or self.sleeping_on_chat
+        breathe = math.sin(self.anim_tick * (0.22 if sleeping_now else 0.5)) * (2.2 if sleeping_now else 1.3) if not self.is_running else 0
+        r = (34 * self.scale) + breathe
+        body_cy = cy + self.hover_offset
+        turn_x = self.head_turn_3d * 14.0 * self.scale
+        turn_y = self.head_pitch_3d * 10.0 * self.scale
+
+        if self.error_flash_timer > 0:
+            neon_color, eye_color = "#f38ba8", "#fda4af"
+        elif self.dizzy_timer > 0 or self.snap_shake_timer > 0:
+            neon_color, eye_color = "#a3e635", "#bef264"
+        elif self.is_running:
+            neon_color, eye_color = "#f59e0b", "#fbbf24"
+        elif sleeping_now:
+            neon_color, eye_color = "#818cf8", "#a5b4fc"
+        else:
+            base_c, hover_c, eye_c = self.themes[self.current_theme]
+            neon_color = hover_c if self.is_hovered else base_c
+            eye_color = eye_c
+
+        if self.is_hanging:
+            ceiling_y = -float(self.root.winfo_y())
+            for side in (-1, 1):
+                shoulder_x = cx + side * (r * 0.72)
+                shoulder_y = body_cy - r * 0.25
+                grip_x = cx + side * (36 * self.scale) + self.hang_swing * 0.4
+                elbow_x = (shoulder_x + grip_x) * 0.5 + side * 8
+                elbow_y = (shoulder_y + ceiling_y) * 0.5
+                self.canvas.create_line(
+                    shoulder_x, shoulder_y, elbow_x, elbow_y, grip_x, ceiling_y,
+                    fill=neon_color, width=3.5, smooth=True, capstyle="round"
+                )
+                self.canvas.create_oval(
+                    grip_x - 5, ceiling_y - 3, grip_x + 5, ceiling_y + 7,
+                    fill="#181825", outline=eye_color, width=2
+                )
+
+        if not self.is_hanging and not self.is_grounded:
+            mast_top_y = body_cy - r - 11 * self.scale
+            self.canvas.create_line(cx, body_cy - r + 2, cx, mast_top_y, fill=neon_color, width=2.5)
+            spin_speed = 0.85 if sleeping_now else 3.2
+            blade_half = abs(math.cos(self.anim_tick * spin_speed)) * (22 * self.scale) + (4 * self.scale)
+            self.canvas.create_line(
+                cx - blade_half, mast_top_y,
+                cx + blade_half, mast_top_y,
+                fill=eye_color, width=3.2, capstyle="round"
+            )
+
+        if self.is_grounded and not self.is_hanging:
+            foot_y = min(self.robot_h - 10, body_cy + r + 8)
+            for side in (-1, 1):
+                fx = cx + side * (16 * self.scale)
+                self.canvas.create_oval(
+                    fx - 11 * self.scale, foot_y - 5.0 * self.scale,
+                    fx + 11 * self.scale, foot_y + 5.0 * self.scale,
+                    fill="#181825", outline=neon_color, width=2.2
+                )
+
+        if self.is_running:
+            start_angle = (self.anim_tick * 45) % 360
+            self.canvas.create_arc(cx - r - 7, body_cy - r - 7, cx + r + 7, body_cy + r + 7, start=start_angle, extent=110, style="arc", outline="#fbbf24", width=3)
+            self.canvas.create_arc(cx - r - 7, body_cy - r - 7, cx + r + 7, body_cy + r + 7, start=(start_angle + 180) % 360, extent=110, style="arc", outline="#38bdf8", width=3)
+
+        rad = math.radians(self.rotation_angle)
+        cos_a, sin_a = math.cos(rad), math.sin(rad)
+        def rotate_pt(px: float, py: float) -> tuple[float, float]:
+            return cx + px * cos_a - py * sin_a, body_cy + px * sin_a + py * cos_a
+
+        ear_h = 11 * self.scale
+        for side in (-1, 1):
+            depth = max(0.2, 1.0 - (side * self.head_turn_3d * 0.65))
+            ew_3d = 5.5 * self.scale * depth
+            ed_3d = (r + 1) - abs(turn_x) * 0.25
+            pts = [
+                rotate_pt(side * (ed_3d - 2) + turn_x * 0.4, -ear_h - turn_y * 0.3),
+                rotate_pt(side * (ed_3d + ew_3d) + turn_x * 0.4, -ear_h - turn_y * 0.3),
+                rotate_pt(side * (ed_3d + ew_3d) + turn_x * 0.4, ear_h - turn_y * 0.3),
+                rotate_pt(side * (ed_3d - 2) + turn_x * 0.4, ear_h - turn_y * 0.3),
+            ]
+            self.canvas.create_polygon(pts, fill=neon_color, outline="")
+
+        self.canvas.create_oval(cx - r, body_cy - r, cx + r, body_cy + r, fill="#181825", outline=neon_color, width=3)
+        ant_x, ant_y = rotate_pt(turn_x * 0.7, -r + (5 * self.scale) + turn_y * 0.6)
+        ant_r = 3.2 * self.scale
+        self.canvas.create_oval(ant_x - ant_r, ant_y - ant_r, ant_x + ant_r, ant_y + ant_r, fill=eye_color, outline="")
+
+        vw = (24 * self.scale) * max(0.72, 1.0 - abs(self.head_turn_3d) * 0.22)
+        vh = (14.5 * self.scale) * max(0.75, 1.0 - abs(self.head_pitch_3d) * 0.18)
+        vcx, vcy = cx + turn_x * 0.85, body_cy + turn_y * 0.85
+        self.canvas.create_oval(vcx - vw, vcy - vh + 2, vcx + vw, vcy + vh + 2, fill="#0b0b12", outline="#313244", width=1.5)
+        eye_sep = (10.5 * self.scale) * max(0.7, 1.0 - abs(self.head_turn_3d) * 0.25)
+
+        if self.dizzy_timer > 0:
+            for side in (-1, 1):
+                ex, ey = vcx + (side * eye_sep), vcy + 1
+                spiral_pts = []
+                for step in range(18):
+                    ang = (step * 0.55) + (self.anim_tick * 3.0 * side)
+                    rad_s = (step / 18.0) * (6.2 * self.scale)
+                    spiral_pts.extend([ex + math.cos(ang) * rad_s, ey + math.sin(ang) * rad_s])
+                self.canvas.create_line(spiral_pts, fill=eye_color, width=2, smooth=True)
+        elif self.yawn_timer > 0:
+            ew = 5.5 * self.scale
+            for side in (-1, 1):
+                self.canvas.create_arc(
+                    vcx + side * eye_sep - ew, vcy - 5,
+                    vcx + side * eye_sep + ew, vcy + 3,
+                    start=0, extent=180, style="arc", outline=eye_color, width=2.5
+                )
+            yawn_env = math.sin(min(1.0, self.yawn_timer / 1.0) * math.pi)
+            mouth_open = yawn_env * (6.0 * self.scale)
+            if mouth_open > 0.6:
+                self.canvas.create_oval(
+                    vcx - 5.0 * self.scale, vcy + 4.5 * self.scale,
+                    vcx + 5.0 * self.scale, vcy + 4.5 * self.scale + mouth_open,
+                    fill="#f38ba8", outline=eye_color, width=1.4
+                )
+        elif sleeping_now:
+            ew = 6.0 * self.scale
+            for side in (-1, 1):
+                self.canvas.create_arc(vcx + side * eye_sep - ew, vcy - 2, vcx + side * eye_sep + ew, vcy + 6, start=180, extent=180, style="arc", outline=eye_color, width=2.5)
+        else:
+            if self._eye_target and time.time() < self._eye_target_until:
+                mx, my = self._eye_target
+            else:
+                cur_mouse = self.root.winfo_pointerxy()
+                if cur_mouse != self.last_mouse_pos:
+                    self.last_mouse_pos = cur_mouse
+                    self.last_mouse_move_time = time.time()
+                mx, my = cur_mouse
+            win_cx, win_cy = self.root.winfo_x() + cx, self.root.winfo_y() + body_cy
+            ang = math.atan2(my - win_cy, mx - win_cx)
+            dist = min(3.2 * self.scale, math.hypot(mx - win_cx, my - win_cy) * 0.015)
+            ox, oy = math.cos(ang) * dist, math.sin(ang) * dist
+            blink_period = 155 if self.work_mode_until > time.time() else 75
+            blink = (int(self.anim_tick * 10) % blink_period) == 0
+            ew, eh = 5.2 * self.scale, (1.2 if blink else 6.8) * self.scale
+            for side in (-1, 1):
+                ex, ey = vcx + (side * eye_sep) + ox, vcy + 1 + oy
+                self.canvas.create_oval(ex - ew, ey - eh, ex + ew, ey + eh, fill=eye_color, outline="")
+
+        if not self.is_hanging:
+            for side in (-1, 1):
+                if sleeping_now:
+                    hx, hy = cx + side * (r * 0.65), body_cy + (r * 0.65) + breathe * 0.5
+                elif self.wave_timer > 0 and side == 1:
+                    wave_ang = math.sin(self.anim_tick * 2.4) * 10.0
+                    hx = cx + (r + 16 * self.scale) + math.cos(self.anim_tick * 2.4) * 4.0
+                    hy = body_cy - (18 * self.scale) + wave_ang
+                elif self.is_running:
+                    hx, hy = cx + side * (r + 12 * self.scale), body_cy + math.sin(self.anim_tick * 2.5 + side) * 6.0 * self.scale
+                else:
+                    hx, hy = cx + side * (r + 10 * self.scale) + turn_x * 0.3, body_cy + (8 * self.scale) + math.sin(self.anim_tick * 0.6 + side) * 3.0 * self.scale
+                hr = 5.5 * self.scale
+                self.canvas.create_oval(hx - hr, hy - hr, hx + hr, hy + hr, fill="#181825", outline=neon_color, width=2.2)
+
+        for zp in self.zzz_particles:
+            sz = max(6, int(zp["size"] * (0.65 + 0.35 * zp["life"])))
+            self.canvas.create_text(zp["x"], zp["y"], text=zp["char"], fill="#c7d2fe", font=("Segoe UI", sz, "bold"))
+
+        if self.dizzy_timer > 0:
+            for i in range(3):
+                star_ang = (self.anim_tick * 1.6) + (i * 2.1)
+                sx = cx + math.cos(star_ang) * (r * 0.78)
+                sy = body_cy - r - 8 + math.sin(star_ang) * 4.5
+                self.canvas.create_text(sx, sy, text="★", fill="#fde047", font=("Segoe UI", 10, "bold"))
+
+        for st in self.impact_stars:
+            size = max(5, int(st["size"] * st["life"]))
+            self.canvas.create_text(st["x"], st["y"], text="★", fill=st["color"], font=("Segoe UI", size, "bold"))
+
+        if self.is_running and self.current_step > 0:
+            self.canvas.create_text(cx, body_cy + r - 6, text=f"#{self.current_step}", fill="#fbbf24", font=("Segoe UI", 8, "bold"))
+
+    def update_status(self, text: str, color: str = "#a6e3a1") -> None:
+        if hasattr(self, "root") and self.root.winfo_exists():
+            self.root.after(0, lambda: self.status_label.config(text=text, fg=color))
+
+    def capture_clean_screen(self) -> Image.Image:
+        global LAST_REGION_SHOT, USE_NEXT_REGION_SHOT
+        with STATE_LOCK:
+            if USE_NEXT_REGION_SHOT and LAST_REGION_SHOT is not None:
+                shot = LAST_REGION_SHOT
+                USE_NEXT_REGION_SHOT = False
+                return shot
+
+        done_event = threading.Event()
+        def _hide() -> None:
+            self.root.attributes("-alpha", 0.0)
+            if self.shadow_win and self.shadow_win.winfo_exists():
+                self.shadow_win.withdraw()
+            if self.is_expanded:
+                self.bar_win.withdraw()
+            if self.is_chat_open and self.chat_win and self.chat_win.winfo_exists():
+                self.chat_win.withdraw()
+            done_event.set()
+        self.root.after(0, _hide)
+        done_event.wait(timeout=0.4)
+        time.sleep(0.08)
+
+        win_rect = get_foreground_window_rect() if self.active_window_crop else None
+        bounds = win_rect if win_rect is not None else get_monitor_bounds(self.monitor_index)
+        with mss.MSS() as sct:
+            raw = sct.grab(bounds)
+            img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+
+        def _show() -> None:
+            self.root.attributes("-alpha", 1.0)
+            if self.shadow_win and self.shadow_win.winfo_exists():
+                self.sync_floor_shadow()
+            if self.is_expanded:
+                self.bar_win.deiconify()
+            if self.is_chat_open and self.chat_win and self.chat_win.winfo_exists():
+                self.chat_win.deiconify()
+            self._enforce_all_topmost()
+        self.root.after(0, _show)
+        return img
+
+    def on_action_btn(self) -> None:
+        if self.is_running:
+            self.emergency_stop()
+        else:
+            self.on_send()
+
+    def on_send(self) -> None:
+        goal = self.entry.get().strip()
+        if not goal or self.is_running:
+            return
+        self.wake_up()
+        self.close_speech_bubble()
+        if self.warn_long_message and len(goal) > self.max_message_chars:
+            notify_long_message("input", goal, self.max_message_chars, self)
+        self.cmd_history.append(goal)
+        self.append_chat_message("user", goal)
+        self.history_idx = -1
+        self.entry.delete(0, tk.END)
+
+        self.is_running = True
+        self.is_paused = False
+        self.stop_requested = False
+        self.current_step = 0
+        self.action_btn.config(text="Stop", bg="#f38ba8")
+        self.update_status("Starting...", "#fbbf24")
+        threading.Thread(target=self.agent_loop, args=(goal,), daemon=True).start()
+
+    def _is_simple_chat_prompt(self, goal: str) -> bool:
+        cleaned = goal.strip().lower().rstrip("!?.")
+        greetings = {"hello", "hi", "hey", "yo", "salut", "bonjour", "bonsoir", "coucou", "ok", "merci", "thanks"}
+        if cleaned in greetings:
+            return True
+        action_words = (
+            "open", "run", "cmd", "terminal", "file", "folder", "click", "type", "scroll",
+            "screen", "window", "volume", "mute", "timer", "note", "clip", "shot", "screenshot",
+            "ouvre", "lance", "fichier", "dossier", "ecran", "fenetre", "son", "minuteur", "mcp", "skill", "evolve",
+        )
+        return len(cleaned) <= 45 and not any(w in cleaned for w in action_words)
+
+    def agent_loop(self, goal: str) -> None:
+        final_text: Optional[str] = None
+        try:
+            simple_chat = self._is_simple_chat_prompt(goal)
+            steps_limit = 1 if simple_chat else self.max_steps
+            for step in range(steps_limit):
+                if self.stop_requested:
+                    self.update_status("Stopped", "#f38ba8")
+                    break
+                while self.is_paused and not self.stop_requested:
+                    time.sleep(0.2)
+                if self.stop_requested:
+                    self.update_status("Stopped", "#f38ba8")
+                    break
+
+                self.current_step = step + 1
+                self.update_status(f"Step {self.current_step}...", "#fbbf24")
+                active_title = get_foreground_window_title()
+
+                if simple_chat:
+                    screenshot = None
+                    prompt = goal
+                elif self.read_screen_as_text:
+                    screen_text = read_screen_text(region_only=False)
+                    screenshot = None
+                    header = f"[Active window: {active_title} | Monitor: {self.monitor_index} | Mode: TEXT]\n{screen_text}"
+                    prompt = f"{header}\n{goal}" if step == 0 else f"{header}\nContinue the task or confirm completion."
+                else:
+                    screenshot = self.capture_clean_screen()
+                    scope = "WIN" if self.active_window_crop else "MON"
+                    header = f"[Active window: {active_title} | Monitor: {self.monitor_index} | Scope: {scope}]"
+                    prompt = f"{header}\n{goal}" if step == 0 else f"{header}\nContinue the task or confirm completion."
+
+                final_text = send_with_fallback(
+                    screenshot,
+                    prompt,
+                    self.update_status,
+                    sync_ui_callback=self.sync_model_dropdown,
+                    allow_tools=not simple_chat,
+                )
+
+                if final_text and final_text.strip():
+                    if self.warn_long_message and len(final_text) > self.max_message_chars:
+                        self.root.after(
+                            0,
+                            lambda t=final_text: notify_long_message("reply", t, self.max_message_chars, self),
+                        )
+                    self.update_status("Done!", "#a6e3a1")
+                    self.root.after(0, lambda t=final_text: self.append_chat_message("assistant", t))
+                    if not self.is_chat_open and not self.dnd_mode:
+                        self.root.after(0, lambda t=final_text: self.show_speech_bubble(t))
+                    break
+                time.sleep(0.35)
+            else:
+                fallback_msg = f"Aucune réponse textuelle après {steps_limit} étapes (vérifie la clé API ou le modèle)."
+                self.update_status("No reply", "#f38ba8")
+                self.root.after(0, lambda m=fallback_msg: self.append_chat_message("assistant", m))
+                if not self.is_chat_open and not self.dnd_mode:
+                    self.root.after(0, lambda m=fallback_msg: self.show_speech_bubble(m))
+        except Exception as e:
+            err_msg = f"Error: {str(e)[:120]}"
+            self.update_status(f"Error: {str(e)[:32]}", "#f38ba8")
+            self.root.after(0, lambda m=err_msg: self.append_chat_message("assistant", m))
+            print("Agent error:", e)
+        finally:
+            self.root.after(0, lambda: self.root.attributes("-alpha", 1.0))
+            self.is_running = False
+            self.is_paused = False
+            self.stop_requested = False
+            self.current_step = 0
+            _, hover_col, _ = self.themes[self.current_theme]
+            self.root.after(0, lambda: self.pause_btn.config(text="Pause", bg="#313244", fg="#f9e2af"))
+            self.root.after(0, lambda: self.action_btn.config(text="Go", bg=hover_col))
+            if self.is_expanded:
+                self.root.after(80, self.entry.focus_force)
+
+    def run(self) -> None:
+        self.root.mainloop()
+
+if __name__ == "__main__":
+    if "--smoke" in sys.argv:
+        load_skills_from_dir()
+        print("SMOKE_OK")
+        sys.exit(0)
+    app = InteractiveRobotUI()
+    app.run()

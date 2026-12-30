@@ -1,0 +1,55 @@
+{
+  "api_keys": [],
+  "theme_name": "Cyan",
+  "custom_colors": [
+    "#0ea5e9",
+    "#38bdf8",
+    "#7dd3fc"
+  ],
+  "sleep_timeout": 18.0,
+  "max_steps": 20,
+  "pyautogui_pause": 0.15,
+  "dnd_mode": true,
+  "dry_run": false,
+  "summon_vk": 32,
+  "enable_ctrl_m_stop": true,
+  "auto_mute_on_timer": false,
+  "active_window_crop": false,
+  "edge_snap": true,
+  "active_profile": "Focus",
+  "max_message_chars": 3500,
+  "warn_long_messages": true,
+  "auto_evolve_enabled": false,
+  "mcp_servers": {},
+  "mcp_timeout_sec": 15.0,
+  "macros": {
+    "Focus Setup": [
+      {
+        "tool": "volume_control",
+        "args": {
+          "action": "mute"
+        }
+      },
+      {
+        "tool": "start_timer",
+        "args": {
+          "minutes": 25,
+          "label": "Focus sprint"
+        }
+      }
+    ],
+    "Desk Snapshot": [
+      {
+        "tool": "snap_screenshot_file",
+        "args": {}
+      },
+      {
+        "tool": "network_status",
+        "args": {}
+      }
+    ]
+  },
+  "monitor_index": 1,
+  "token_saver_crop": false,
+  "read_screen_as_text": false
+}

@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hobby AI — Démo & présentation</title>
+  <style>
+    :root {
+      --bg: #11111b; --panel: #181825; --border: #313244;
+      --text: #cdd6f4; --muted: #a6adc8; --accent: #0ea5e9; --accent2: #7dd3fc;
+      --green: #a6e3a1;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text);
+      font: 16px/1.6 "Segoe UI", system-ui, sans-serif; }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 48px 24px 80px; }
+    header { border-bottom: 1px solid var(--border); padding-bottom: 28px; margin-bottom: 40px; }
+    .badge { display: inline-block; padding: 4px 12px; border-radius: 999px;
+      background: #0ea5e922; color: var(--accent2); border: 1px solid #0ea5e955;
+      font-size: 13px; letter-spacing: .04em; }
+    h1 { margin: 16px 0 8px; font-size: clamp(32px, 5vw, 48px); line-height: 1.15; }
+    h1 span { color: var(--accent); }
+    .sub { color: var(--muted); font-size: 18px; max-width: 680px; }
+    .actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 24px; }
+    a.btn { display: inline-block; padding: 10px 20px; border-radius: 8px;
+      text-decoration: none; font-weight: 600; transition: transform .15s, background .15s; }
+    a.btn:hover { transform: translateY(-2px); }
+    .primary { background: var(--accent); color: #08121c; }
+    .ghost { border: 1px solid var(--border); color: var(--text); background: var(--panel); }
+    h2 { margin: 48px 0 16px; font-size: 24px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
+    .card { background: var(--panel); border: 1px solid var(--border);
+      border-radius: 12px; padding: 20px; }
+    .card h3 { margin: 0 0 6px; font-size: 16px; color: var(--accent2); }
+    .card p { margin: 0; color: var(--muted); font-size: 14px; }
+    .mock { background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+      overflow: hidden; margin-top: 12px; }
+    .mock-bar { display: flex; align-items: center; gap: 8px; padding: 10px 14px;
+      background: #1e1e2e; border-bottom: 1px solid var(--border); font-size: 13px; color: var(--muted); }
+    .dot { width: 10px; height: 10px; border-radius: 50%; }
+    .mock-body { display: grid; grid-template-columns: 220px 1fr; min-height: 220px; }
+    .side { border-right: 1px solid var(--border); padding: 14px; font-size: 13px; color: var(--muted); }
+    .side div { padding: 7px 10px; border-radius: 6px; }
+    .side .on { background: #0ea5e922; color: var(--accent2); }
+    .chat { padding: 16px; font-size: 14px; }
+    .msg { background: #1e1e2e; border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px 14px; margin-bottom: 10px; }
+    .msg b { color: var(--accent2); }
+    .status { margin-top: 12px; color: var(--green); font-size: 13px; }
+    pre { background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+      padding: 16px; overflow-x: auto; color: var(--accent2); font-size: 14px; }
+    code { font-family: Consolas, "Cascadia Code", monospace; }
+    .warn { border-left: 3px solid #f9e2af; padding-left: 14px; color: var(--muted); }
+    footer { margin-top: 56px; border-top: 1px solid var(--border); padding-top: 20px;
+      color: var(--muted); font-size: 13px; }
+    @media (max-width: 640px) { .mock-body { grid-template-columns: 1fr; } .side { display: none; } }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <span class="badge">PROJET PYTHON · BUREAU · GITHUB PAGES</span>
+    <h1>Hobby <span>AI</span></h1>
+    <p class="sub">Un agent de bureau automatisé en Python avec interface Tkinter : capture d'écran,
+      contrôle souris/clavier, macros, profils de travail et connexion Groq / Google Gemini.</p>
+    <div class="actions">
+      <a class="btn primary" href="https://github.com/peakbuild112000/Main-py">Voir le dépôt GitHub</a>
+      <a class="btn ghost" href="https://github.com/peakbuild112000/Main-py/blob/main/Main.py">Ouvrir Main.py</a>
+      <a class="btn ghost" href="https://github.com/peakbuild112000/Main-py/archive/refs/heads/main.zip">Télécharger le ZIP</a>
+    </div>
+  </header>
+
+  <h2>Aperçu de l'interface</h2>
+  <div class="mock">
+    <div class="mock-bar">
+      <span class="dot" style="background:#f38ba8"></span>
+      <span class="dot" style="background:#f9e2af"></span>
+      <span class="dot" style="background:#a6e3a1"></span>
+      <span style="margin-left:8px">Hobby AI — Main.py</span>
+    </div>
+    <div class="mock-body">
+      <div class="side">
+        <div class="on">💬 Discussions</div>
+        <div>⚙️ Hobby Settings</div>
+        <div>🔌 MCP Servers</div>
+        <div>⏱️ Work Mode</div>
+        <div>🎯 Macros</div>
+      </div>
+      <div class="chat">
+        <div class="msg"><b>Vous</b> · Prépare mon espace de focus</div>
+        <div class="msg"><b>Hobby</b> · Mode DND activé, son coupé, minuteur 25 min lancé.</div>
+        <div class="status">● Prêt · Profil actif : Focus · Fournisseur : Groq</div>
+      </div>
+    </div>
+  </div>
+
+  <h2>Fonctionnalités</h2>
+  <div class="grid">
+    <div class="card"><h3>🖥️ Automatisation du bureau</h3>
+      <p>Capture d'écran (mss / Pillow), contrôle clavier et souris (pyautogui), détection de fenêtre active.</p></div>
+    <div class="card"><h3>🤖 Deux fournisseurs IA</h3>
+      <p>Bascule entre Groq et Google Gemini (avec support Vertex AI), gestion de plusieurs clés.</p></div>
+    <div class="card"><h3>⚡ Macros &amp; profils</h3>
+      <p>Profils Dev / Focus / Safe, macros personnalisables, minuteur et mode « ne pas déranger ».</p></div>
+    <div class="card"><h3>🔐 Sécurité</h3>
+      <p>Mode <code>dry_run</code>, approbation manuelle pour la souris, clés API stockées hors du dépôt.</p></div>
+  </div>
+
+  <h2>Démarrage rapide</h2>
+  <pre><code>git clone https://github.com/peakbuild112000/Main-py.git
+cd Main-py
+pip install google-genai groq mss pillow pyautogui
+copy _hobby_settings.example.json _hobby_settings.json
+python Main.py</code></pre>
+  <p class="warn">Ajoute ta propre clé API dans <code>_hobby_settings.json</code> avant le lancement.
+    Ce fichier est ignoré par Git : tes clés ne sont jamais poussées sur GitHub.</p>
+
+  <footer>Page de présentation hébergée avec GitHub Pages ·
+    <a href="https://github.com/peakbuild112000/Main-py" style="color:var(--accent2)">peakbuild112000/Main-py</a>
+  </footer>
+</div>
+</body>
+</html>
