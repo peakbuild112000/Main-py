@@ -16,6 +16,6 @@ _hobby_skills/__pycache__/
 _hobby_skills/*.bak
 _hobby_skills/exercise_*.py
 
-# Secrets et journaux locaux : ne jamais versionner
+# Secrets and local logs: never commit
 _hobby_settings.json
 _hobby_audit.jsonl

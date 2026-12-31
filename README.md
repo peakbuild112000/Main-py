@@ -1,23 +1,23 @@
 # Hobby AI — `Main.py`
 
-Agent de bureau automatisé en Python (interface Tkinter) capable d'interagir avec l'écran, le clavier, la souris, les fenêtres et des serveurs MCP, via Groq ou Google Gemini.
+A Python desktop automation agent with a Tkinter interface. It can interact with the screen, keyboard, mouse, windows and MCP servers through Groq or Google Gemini.
 
-- **Démo / présentation :** https://peakbuild112000.github.io/Main-py/
-- **Code source :** `Main.py` (point d'entrée unique)
+- **Demo / showcase:** https://peakbuild112000.github.io/Main-py/
+- **Source code:** `Main.py` (single entry point)
 
-## Contenu du dépôt
+## Repository contents
 
-| Fichier | Rôle |
+| File | Purpose |
 | --- | --- |
-| `Main.py` | Application principale (interface + logique de l'agent) |
-| `Main.py.bak` | Sauvegarde de la version précédente |
-| `patch_hobby.py` | Script de patch |
-| `_hobby_memory.py` | État des discussions sauvegardées |
-| `_hobby_settings.example.json` | Modèle de configuration **sans clé API** |
-| `_hobby_skills/` | Modules de compétences de l'agent |
-| `docs/index.html` | Page de présentation (GitHub Pages) |
+| `Main.py` | Main application (GUI + agent logic) |
+| `Main.py.bak` | Backup of the previous version |
+| `patch_hobby.py` | Patch helper script |
+| `_hobby_memory.py` | Saved chat threads state |
+| `_hobby_settings.example.json` | Configuration template **without API keys** |
+| `_hobby_skills/` | Agent skill modules |
+| `docs/index.html` | Showcase page (GitHub Pages) |
 
-Les fichiers `_hobby_settings.json` (clés API), `_hobby_audit.jsonl` (journal local) et le reste du dossier `Downloads` sont volontairement ignorés par `.gitignore`.
+`_hobby_settings.json` (API keys), `_hobby_audit.jsonl` (local log) and everything else in the `Downloads` folder are intentionally excluded via `.gitignore`.
 
 ## Installation
 
@@ -25,24 +25,24 @@ Les fichiers `_hobby_settings.json` (clés API), `_hobby_audit.jsonl` (journal l
 pip install google-genai groq mss pillow pyautogui
 ```
 
-Copie `_hobby_settings.example.json` vers `_hobby_settings.json`, puis ajoute ta clé API dans `"api_keys"` :
+Copy `_hobby_settings.example.json` to `_hobby_settings.json` and add your API key under `"api_keys"`:
 
 ```json
 "api_keys": ["gsk_..."]
 ```
 
-> ⚠️ Ne commite jamais `_hobby_settings.json` : il contient tes clés API en clair.
+> ⚠️ Never commit `_hobby_settings.json`: it stores your API keys in plain text.
 
-## Lancement
+## Run
 
 ```powershell
 python Main.py
 ```
 
-## Fonctionnalités principales
+## Key features
 
-- Interface graphique Tkinter (thème personnalisable, profils *Dev / Focus / Safe*)
-- Pilotage du bureau : capture d'écran, souris, clavier, gestion des fenêtres
-- Macros configurables et minuteur de travail
-- Intégration Groq / Google Gemini, serveurs MCP, discussions sauvegardées
-- Mode `dry_run` et approbation manuelle pour les actions sensibles
+- Tkinter GUI with customizable themes and *Dev / Focus / Safe* profiles
+- Desktop control: screen capture, mouse, keyboard, window management
+- Configurable macros, work timer and do-not-disturb mode
+- Groq / Google Gemini integration (with Vertex AI support), MCP servers, saved conversations
+- `dry_run` mode and manual approval for sensitive actions

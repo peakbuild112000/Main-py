@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="fr">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Hobby AI — Démo & présentation</title>
+  <title>Hobby AI — Demo &amp; Showcase</title>
   <style>
     :root {
       --bg: #11111b; --panel: #181825; --border: #313244;
@@ -59,18 +59,18 @@
 <body>
 <div class="wrap">
   <header>
-    <span class="badge">PROJET PYTHON · BUREAU · GITHUB PAGES</span>
+    <span class="badge">PYTHON PROJECT · DESKTOP · GITHUB PAGES</span>
     <h1>Hobby <span>AI</span></h1>
-    <p class="sub">Un agent de bureau automatisé en Python avec interface Tkinter : capture d'écran,
-      contrôle souris/clavier, macros, profils de travail et connexion Groq / Google Gemini.</p>
+    <p class="sub">A Python desktop automation agent with a Tkinter interface: screen capture,
+      mouse and keyboard control, macros, work profiles, and Groq / Google Gemini integration.</p>
     <div class="actions">
-      <a class="btn primary" href="https://github.com/peakbuild112000/Main-py">Voir le dépôt GitHub</a>
-      <a class="btn ghost" href="https://github.com/peakbuild112000/Main-py/blob/main/Main.py">Ouvrir Main.py</a>
-      <a class="btn ghost" href="https://github.com/peakbuild112000/Main-py/archive/refs/heads/main.zip">Télécharger le ZIP</a>
+      <a class="btn primary" href="https://github.com/peakbuild112000/Main-py">View GitHub repository</a>
+      <a class="btn ghost" href="https://github.com/peakbuild112000/Main-py/blob/main/Main.py">Open Main.py</a>
+      <a class="btn ghost" href="https://github.com/peakbuild112000/Main-py/archive/refs/heads/main.zip">Download ZIP</a>
     </div>
   </header>
 
-  <h2>Aperçu de l'interface</h2>
+  <h2>Interface preview</h2>
   <div class="mock">
     <div class="mock-bar">
       <span class="dot" style="background:#f38ba8"></span>
@@ -87,35 +87,35 @@
         <div>🎯 Macros</div>
       </div>
       <div class="chat">
-        <div class="msg"><b>Vous</b> · Prépare mon espace de focus</div>
-        <div class="msg"><b>Hobby</b> · Mode DND activé, son coupé, minuteur 25 min lancé.</div>
-        <div class="status">● Prêt · Profil actif : Focus · Fournisseur : Groq</div>
+        <div class="msg"><b>You</b> · Set up my focus workspace</div>
+        <div class="msg"><b>Hobby</b> · DND enabled, sound muted, 25-minute timer started.</div>
+        <div class="status">● Ready · Active profile: Focus · Provider: Groq</div>
       </div>
     </div>
   </div>
 
-  <h2>Fonctionnalités</h2>
+  <h2>Features</h2>
   <div class="grid">
-    <div class="card"><h3>🖥️ Automatisation du bureau</h3>
-      <p>Capture d'écran (mss / Pillow), contrôle clavier et souris (pyautogui), détection de fenêtre active.</p></div>
-    <div class="card"><h3>🤖 Deux fournisseurs IA</h3>
-      <p>Bascule entre Groq et Google Gemini (avec support Vertex AI), gestion de plusieurs clés.</p></div>
-    <div class="card"><h3>⚡ Macros &amp; profils</h3>
-      <p>Profils Dev / Focus / Safe, macros personnalisables, minuteur et mode « ne pas déranger ».</p></div>
-    <div class="card"><h3>🔐 Sécurité</h3>
-      <p>Mode <code>dry_run</code>, approbation manuelle pour la souris, clés API stockées hors du dépôt.</p></div>
+    <div class="card"><h3>🖥️ Desktop automation</h3>
+      <p>Screen capture (mss / Pillow), mouse and keyboard control (pyautogui), active window detection.</p></div>
+    <div class="card"><h3>🤖 Two AI providers</h3>
+      <p>Switch between Groq and Google Gemini (including Vertex AI), with multi-key support.</p></div>
+    <div class="card"><h3>⚡ Macros &amp; profiles</h3>
+      <p>Dev / Focus / Safe profiles, customizable macros, work timer and do-not-disturb mode.</p></div>
+    <div class="card"><h3>🔐 Safety</h3>
+      <p><code>dry_run</code> mode, manual approval for mouse actions, API keys kept out of the repository.</p></div>
   </div>
 
-  <h2>Démarrage rapide</h2>
+  <h2>Quick start</h2>
   <pre><code>git clone https://github.com/peakbuild112000/Main-py.git
 cd Main-py
 pip install google-genai groq mss pillow pyautogui
 copy _hobby_settings.example.json _hobby_settings.json
 python Main.py</code></pre>
-  <p class="warn">Ajoute ta propre clé API dans <code>_hobby_settings.json</code> avant le lancement.
-    Ce fichier est ignoré par Git : tes clés ne sont jamais poussées sur GitHub.</p>
+  <p class="warn">Add your own API key to <code>_hobby_settings.json</code> before launching.
+    This file is ignored by Git, so your keys are never pushed to GitHub.</p>
 
-  <footer>Page de présentation hébergée avec GitHub Pages ·
+  <footer>Showcase page hosted with GitHub Pages ·
     <a href="https://github.com/peakbuild112000/Main-py" style="color:var(--accent2)">peakbuild112000/Main-py</a>
   </footer>
 </div>
